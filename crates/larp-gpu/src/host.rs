@@ -382,6 +382,21 @@ fn inline_copies_on_graphics() -> bool {
     }
 }
 
+/// Per-stage microsecond accumulators inside `Host::submit` for the 5-second
+/// periodic `prep_breakdown` log line (0=ask_once, 1=lists, 2=flush_snap,
+/// 3=tex_obj, 4=copy_send, 5=card_before, 6=execute).
+static PREP_STAGES_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static PREP_STAGE_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Early copy drain overlaps a separate copy queue with title list prep.
+/// When copies run inline on `queues[GRAPHICS]` (`<= 6 GiB` cards), there is
+/// no separate queue to overlap with — draining early only splits one
+/// submission's uploads into two graphics `ExecuteCommandLists` calls.
+#[inline]
+fn should_early_drain_copies(own: bool, inline_copies: bool) -> bool {
+    !own && !inline_copies
+}
+
 // Adapted from VGLALALA/vodka-rdna b6572d08, via iceboerg00/larp-amd
 // be97eb5 (GPL-3.0). Keep the extra ordering opt-in on other adapters.
 fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
@@ -394,7 +409,15 @@ fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tile_copy_tests {
-    use super::new_tiles_after_copies;
+    use super::{new_tiles_after_copies, should_early_drain_copies};
+
+    #[test]
+    fn early_copy_drain_skips_own_and_inline_graphics_copies() {
+        assert!(should_early_drain_copies(false, false));
+        assert!(!should_early_drain_copies(true, false));
+        assert!(!should_early_drain_copies(false, true));
+        assert!(!should_early_drain_copies(true, true));
+    }
 
     #[test]
     fn new_mappings_default_to_copy_ordering_only_on_amd() {
@@ -548,6 +571,9 @@ impl CopyBatch {
             }
             let inline = inline_copies_on_graphics();
             // SAFETY: one open copy/graphics list on its own lease, retained below.
+            // Keep inline graphics copies in their own `ExecuteCommandLists` so
+            // D3D12 implicit `COPY_DEST -> COMMON` decay and L2 visibility happen
+            // cleanly without global `ALIASING(NULL, NULL)` GPU pipeline drains.
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -593,14 +619,25 @@ struct CopySpan {
 /// immutable staging memory and destinations are separate, non-aliasing
 /// buffers. The resulting copies write disjoint ranges in destination order.
 fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<CopySpan> {
-    let mut starts = Vec::with_capacity(places.len());
+    thread_local! {
+        static STARTS: std::cell::RefCell<Vec<(usize, u64, usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ACTIVE: std::cell::RefCell<std::collections::BinaryHeap<(usize, u64)>> =
+            const { std::cell::RefCell::new(std::collections::BinaryHeap::new()) };
+    }
+    let mut starts = STARTS.take();
+    starts.clear();
+    let n = places.len();
+    if starts.capacity() < n {
+        starts.reserve(n - starts.capacity());
+    }
     starts.extend(places.enumerate().filter_map(|(index, (buffer, at, len))| {
         let end = at.checked_add(len)?;
         (len != 0).then_some((buffer, at, index, end))
     }));
     starts.sort_unstable();
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
-    let mut active = std::collections::BinaryHeap::new();
+    let mut active = ACTIVE.take();
+    active.clear();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
         // Sorting can expose disjoint writes that arrived out of order.
         // Stop before the first pair that needs last-writer resolution.
@@ -617,6 +654,7 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
         if buffer.is_empty() {
             continue;
         }
+        active.clear();
         let mut next = buffer.iter().peekable();
         let mut at = buffer[0].1;
         loop {
@@ -648,6 +686,10 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
             at = to;
         }
     }
+    starts.clear();
+    active.clear();
+    STARTS.set(starts);
+    ACTIVE.set(active);
     spans
 }
 
@@ -1040,11 +1082,16 @@ fn sweep() {
     crate::drivercache::start();
     crate::memory::trim_idle();
     crate::shadow::let_go_idle();
+    crate::pieces::settle_idle();
+    crate::smallslab::reclaim();
+    crate::dlssfg::trim_idle_copies();
     crate::poolheap::trim_layouts();
     crate::allocators::trim_idle();
     let hot = crate::cardmem::adaptive_cleanup();
     crate::heaps::trim_idle_card_spare(hot);
-    let tight = crate::cardmem::six_gib_budget() && crate::cardmem::pressure_level() >= 3;
+    let tight = crate::cardmem::six_gib_budget()
+        && (crate::cardmem::pressure_level() >= 1
+            || crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
     let keep_card_pool = if hot || tight { 0 } else { 2 };
     crate::card_pool::trim(keep_card_pool);
     crate::copyslab::warm();
@@ -2846,29 +2893,44 @@ fn used_lately_slot(copy: usize) -> usize {
 
 /// Dirty-field bitmask on [`HostList`] so [`HostList::clear`], submission
 /// helpers, and read-only scans skip locking untouched mutex-protected fields.
-const DIRTY_SYNCED_TWIN: u16 = 1 << 0;
-const DIRTY_BARRIER_BATCHES: u16 = 1 << 1;
-const DIRTY_NAMED: u16 = 1 << 2;
-const DIRTY_ENTRIES: u16 = 1 << 3;
-const DIRTY_AWAY: u16 = 1 << 4;
-const DIRTY_TWINS: u16 = 1 << 5;
-const DIRTY_PIPELINES: u16 = 1 << 6;
-const DIRTY_CARD_READS: u16 = 1 << 7;
-const DIRTY_CARD_CONSTANTS: u16 = 1 << 8;
-const DIRTY_NOTES: u16 = 1 << 9;
-const DIRTY_SCRATCH: u16 = 1 << 10;
-const DIRTY_CARD_FILLS: u16 = 1 << 11;
-const DIRTY_CARD_DECLARED: u16 = 1 << 12;
-const DIRTY_CARD_CLOSED: u16 = 1 << 13;
-const DIRTY_GPU_WRITES: u16 = 1 << 14;
+const DIRTY_SYNCED_TWIN: u32 = 1 << 0;
+const DIRTY_BARRIER_BATCHES: u32 = 1 << 1;
+const DIRTY_NAMED: u32 = 1 << 2;
+const DIRTY_ENTRIES: u32 = 1 << 3;
+const DIRTY_AWAY: u32 = 1 << 4;
+const DIRTY_TWINS: u32 = 1 << 5;
+const DIRTY_PIPELINES: u32 = 1 << 6;
+const DIRTY_CARD_READS: u32 = 1 << 7;
+const DIRTY_CARD_CONSTANTS: u32 = 1 << 8;
+const DIRTY_NOTES: u32 = 1 << 9;
+const DIRTY_SCRATCH: u32 = 1 << 10;
+const DIRTY_CARD_FILLS: u32 = 1 << 11;
+const DIRTY_CARD_DECLARED: u32 = 1 << 12;
+const DIRTY_CARD_CLOSED: u32 = 1 << 13;
+const DIRTY_GPU_WRITES: u32 = 1 << 14;
+const DIRTY_OPEN_USES: u32 = 1 << 15;
+const DIRTY_ENDS_AT_WRITE: u32 = 1 << 16;
+const DIRTY_BACKS_WRITES: u32 = 1 << 17;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
 #[inline(always)]
-fn mark_fields(dirty: &std::sync::atomic::AtomicU16, bits: u16) {
+fn mark_fields(dirty: &std::sync::atomic::AtomicU32, bits: u32) {
     if dirty.load(Ordering::Relaxed) & bits != bits {
         dirty.fetch_or(bits, Ordering::Relaxed);
     }
+}
+
+/// A loaded handle already rests in a state that allows shader reads and copy
+/// sources. Until this list moves its first texture, there is no override to
+/// look up. Keep the bit set through close, even after moving a texture back.
+#[inline]
+fn own_target(dirty: &std::sync::atomic::AtomicU32, rest: u32, wanted: u32) -> Option<u32> {
+    if wanted & !rest == 0 {
+        return (dirty.load(Ordering::Relaxed) & DIRTY_AWAY != 0).then_some(rest);
+    }
+    mark_fields(dirty, DIRTY_AWAY);
+    Some(wanted)
 }
 
 /// A host command list, recorded from allocators of the threads that open
@@ -2936,6 +2998,9 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 2]>,
+    /// Lock-free mirror of `leases[LEASE_LIST].is_none()` so `Host::submit`
+    /// never locks `leases` 1,500-2,000 times/frame during preparation.
+    released: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     /// Stored as `Vec<Arc<str>>` (deduplicated lazily on slow/crash logs) to
     /// avoid `BTreeSet<String>` balancing and heap allocation on pipeline switches.
@@ -3012,7 +3077,7 @@ pub(crate) struct HostList {
     pending_close: std::sync::atomic::AtomicBool,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
-    dirty: std::sync::atomic::AtomicU16,
+    dirty: std::sync::atomic::AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -3548,8 +3613,8 @@ fn record_twin_copy(
             } else if sub[1] == 0 {
                 list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
                         let index = mip + slice * mips;
                         list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
                     }
@@ -4542,9 +4607,13 @@ static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
 
 fn heap_scatter_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_SCATTER")
-            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    *ON.get_or_init(|| match std::env::var("LARP_HEAP_SCATTER") {
+        Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        // On <= 6 GiB cards (`inline_copies_on_graphics()`), fed-heap uploads
+        // otherwise become hundreds of individual `CopyBufferRegion` calls on
+        // a DIRECT list; compute scatter replaces them with a single Dispatch
+        // coalesced into `prelude_sends`.
+        Err(_) => inline_copies_on_graphics(),
     })
 }
 
@@ -5575,8 +5644,19 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(line: impl IntoIterator<Item = Option<(usize, u64)>>, completed: [u64; 2]) -> usize {
+    line.into_iter().take_while(|f| f.is_none_or(|(q, f)| f <= completed[q])).count()
+}
+
+// A small landing between bursts must not shrink the producer buffer.
+// Swap only when the whole line is ready and its capacity is covered.
+fn take_landed<T>(pending: &mut Vec<T>, n: usize, ready: &mut Vec<T>) {
+    debug_assert!(ready.is_empty());
+    if n == pending.len() && ready.capacity() >= pending.capacity() {
+        std::mem::swap(pending, ready);
+    } else {
+        ready.extend(pending.drain(..n));
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6009,11 +6089,19 @@ struct Shared {
 /// the console. They are counted.
 fn meet(a: &Touch, b: &Touch) -> Shared {
     let mut s = Shared::default();
-    for (k, u) in &a.textures {
-        let Some(v) = b.textures.get(k) else { continue };
+    // Both texture predicates are symmetric. A bracket alone orders
+    // the pair, but only a shared write settles the counter as well.
+    let (small, large) = if a.textures.len() <= b.textures.len() {
+        (&a.textures, &b.textures)
+    } else {
+        (&b.textures, &a.textures)
+    };
+    for (k, u) in small {
+        let Some(v) = large.get(k) else { continue };
         if u.write || v.write {
             s.order = true;
             s.textures = true;
+            break;
         } else if u.bracket || v.bracket {
             s.order = true;
         }
@@ -6043,7 +6131,11 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    // Only the unordered-pair counters consume this flag. Held copies
+    // alone never ask for a queue wait. Keep Touch::held for send ordering.
+    if cfg!(feature = "diagnostics") {
+        s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    }
     s
 }
 
@@ -7616,6 +7708,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut ready = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -7625,35 +7718,32 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                let mut fences = line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                });
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let n = landable(fences.clone(), completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    break Err(fences.next().flatten().unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                take_landed(&mut line.line, n, &mut ready);
+                debug_assert!(line.in_hand.is_empty());
+                line.in_hand.extend(ready.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
+                break Ok(());
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => {
+                host.relay_land(&mut ready, &mut fetch);
+                ready.reuse();
+            }
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -7761,6 +7851,19 @@ fn late_line(frames: f64) {
     }
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
+        let w_total = w[WHY_SYNC] + w[WHY_VALUE] + w[WHY_STALE] + w[WHY_READ] + w[WHY_RUN] + w[WHY_MOST] + w[WHY_FENCE];
+        if w_total >= 3.0 {
+            tracing::info!(
+                "gpu settle breakdown (ms/frame): total={w_total:.1} sync={:.1} value={:.1} stale={:.1} read={:.1} run={:.1} most={:.1} fence={:.1}",
+                w[WHY_SYNC],
+                w[WHY_VALUE],
+                w[WHY_STALE],
+                w[WHY_READ],
+                w[WHY_RUN],
+                w[WHY_MOST],
+                w[WHY_FENCE],
+            );
+        }
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
@@ -8506,6 +8609,7 @@ impl Host {
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 behind: OnceLock::new(),
+                released: std::sync::atomic::AtomicBool::new(lease.is_none()),
                 leases: Mutex::new([lease, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -8528,7 +8632,7 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
-                dirty: std::sync::atomic::AtomicU16::new(0),
+                dirty: std::sync::atomic::AtomicU32::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -8542,7 +8646,16 @@ impl Host {
     }
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// Gated behind diagnostics, card timing, or debug logging so release runs
+    /// do not spawn 4 permanent watcher threads or issue ~50-80 extra WDDM
+    /// `Queue::Signal` + `SetEventOnCompletion` transitions per frame.
     fn card_clock(&self) -> Option<&'static CardClock> {
+        if !(cfg!(feature = "diagnostics")
+            || crate::cardzones::times()
+            || tracing::enabled!(tracing::Level::DEBUG))
+        {
+            return None;
+        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
@@ -9936,6 +10049,9 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> =
             back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        if declared.is_empty() && copies.is_empty() && !crate::shadow::any_card_dirty() {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -10789,7 +10905,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -10852,7 +10968,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -10895,7 +11011,7 @@ impl Host {
                 let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
-            in_hand.clear();
+            in_hand.reuse();
             // What is still in the air, from the flights that are.
             written.clear();
             by_copy.clear();
@@ -11477,11 +11593,14 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group(lists, order, queue, after, None, false));
     }
 
-    /// Split title submissions keep the submission lock across the groups
-    /// so other queues cannot insert work between their sends.
+    /// Split title submissions keep the submission lock across groups when
+    /// `keep_lock` is true and the flight line is not full, so other queues
+    /// cannot insert work between their sends. Before blocking on `LineWait`
+    /// (`most`), or when `keep_lock` is false, the lock is released first
+    /// (adapted from Mothercore/Vodka Continued `f31f6643`, GPL-3.0-or-later).
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -11489,10 +11608,11 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        keep_lock: bool,
     ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return submitted;
+            return if keep_lock { submitted } else { None };
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -11549,6 +11669,15 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        // The flight is already joined to the line in submission order; release
+        // the submission lock before any back-pressure wait (or when no later
+        // split group needs continuity) so Present/settle never stalls behind LineWait.
+        let kept = if most || !keep_lock {
+            drop(submitted);
+            None
+        } else {
+            Some(submitted)
+        };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
@@ -11561,7 +11690,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        Some(submitted)
+        kept
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -11861,9 +11990,10 @@ impl Host {
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
         let mut copy_batch = CopyBatch::new();
-        if !own {
+        if should_early_drain_copies(own, inline_copies_on_graphics()) {
             // Overlap the first drain with title preparation. Own submissions
-            // have no title work to overlap and use only the final drain.
+            // have no title work to overlap, and inline graphics copies share
+            // the graphics queue, so both use only the final drain.
             if crate::heapfeed::queued() {
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
                 self.heap_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
@@ -11948,6 +12078,8 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        let t_ask = std::time::Instant::now();
+        PREP_STAGES_US[0].fetch_add((t_ask - started).as_micros() as u64, Ordering::Relaxed);
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -12081,6 +12213,8 @@ impl Host {
             title_tail.map(SubmissionTail::Title)
         };
         crate::cardzones::layers_before(runs.len(), queue);
+        let t_lists = std::time::Instant::now();
+        PREP_STAGES_US[1].fetch_add((t_lists - t_ask).as_micros() as u64, Ordering::Relaxed);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
@@ -12105,6 +12239,8 @@ impl Host {
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
+        let t_snap = std::time::Instant::now();
+        PREP_STAGES_US[2].fetch_add((t_snap - t_lists).as_micros() as u64, Ordering::Relaxed);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -12168,6 +12304,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
         // Take the pieces and their mappings alongside the other late uploads.
+        let t_tex = std::time::Instant::now();
+        PREP_STAGES_US[3].fetch_add((t_tex - t_snap).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         self.pieces_send(&mut copy_batch);
         // Taken buffers' and buffer objects' bytes
@@ -12199,6 +12337,8 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        let t_copy = std::time::Instant::now();
+        PREP_STAGES_US[4].fetch_add((t_copy - t_tex).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
@@ -12218,6 +12358,7 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        PREP_STAGES_US[5].fetch_add((prepared - t_copy).as_micros() as u64, Ordering::Relaxed);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -12261,6 +12402,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let t_exec_start = std::time::Instant::now();
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -12289,6 +12431,7 @@ impl Host {
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             cut_executed.fire();
+            PREP_STAGES_US[6].fetch_add(t_exec_start.elapsed().as_micros() as u64, Ordering::Relaxed);
             self.card_sent(queue);
             lists.clear();
             SUBMIT_LISTS.set(lists);
@@ -12329,18 +12472,20 @@ impl Host {
                         }
                     }
                 }
-                let deferred = list.deferred();
-                backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
-                    if row == 0 || rows == 0 {
-                        return None;
-                    }
-                    let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                    Some((at, at.saturating_add(span)))
-                }));
-                // Each write counts from the signal behind its list's group.
-                let mark = marks.get(group).copied().unwrap_or(fence);
-                writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
-                group += usize::from(deferred.ends_at_write);
+                if list.has_dirty(DIRTY_BACKS_WRITES | DIRTY_ENDS_AT_WRITE) {
+                    let deferred = list.deferred();
+                    backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
+                        if row == 0 || rows == 0 {
+                            return None;
+                        }
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        Some((at, at.saturating_add(span)))
+                    }));
+                    // Each write counts from the signal behind its list's group.
+                    let mark = marks.get(group).copied().unwrap_or(fence);
+                    writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+                    group += usize::from(deferred.ends_at_write);
+                }
             }
             let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
             SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
@@ -13077,14 +13222,17 @@ impl HostList {
     pub(crate) fn release(&self) {
         self.finish_pending_close();
         self.clear();
-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        *leases = [None, None];
+        self.released.store(true, Ordering::Release);
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
+    #[inline(always)]
     pub(crate) fn released(&self) -> bool {
-        self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+        self.released.load(Ordering::Acquire)
     }
 
     /// Opens `list` (this list or its list behind: `side`, a
@@ -13094,9 +13242,15 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
+        if side == LEASE_LIST {
+            self.released.store(true, Ordering::Release);
+        }
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
+        if side == LEASE_LIST {
+            self.released.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -13108,12 +13262,12 @@ impl HostList {
     }
 
     #[inline(always)]
-    fn mark_dirty(&self, bits: u16) {
+    fn mark_dirty(&self, bits: u32) {
         mark_fields(&self.dirty, bits);
     }
 
     #[inline(always)]
-    fn has_dirty(&self, bit: u16) -> bool {
+    fn has_dirty(&self, bit: u32) -> bool {
         self.dirty.load(Ordering::Relaxed) & bit != 0
     }
 
@@ -13461,6 +13615,7 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
+    #[allow(dead_code)]
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
         {
@@ -13468,6 +13623,27 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+    }
+
+    /// Batched [`HostList::stated`]: acquires `named` once and `entries` once
+    /// for all texture statements produced by a single `BarrierX` call.
+    pub(crate) fn stated_many(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        statements: impl IntoIterator<Item = (usize, [u32; 6], u32, bool)>,
+    ) {
+        let mut iter = statements.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (at, sub, layout, written) in iter {
+            let copy = &copies[at];
+            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            entries.push((copy.clone(), sub, layout));
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -13480,6 +13656,22 @@ impl HostList {
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
+    }
+
+    /// The last layout barrier stated for `copy` in this list alone (if any).
+    pub(crate) fn layout_stated(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Option<u32> {
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .rev()
+            .find(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
+            .map(|(_, _, stated)| *stated)
     }
 
     /// The host layout of flattened subresource `subresource` of `copy` at
@@ -13510,9 +13702,8 @@ impl HostList {
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
-        let to = if wanted & !rest == 0 { rest } else { wanted };
+        let Some(to) = own_target(&self.dirty, rest, wanted) else { return };
         let from = {
-            self.mark_dirty(DIRTY_AWAY);
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
@@ -13567,6 +13758,17 @@ impl HostList {
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
+    }
+
+    /// The list's commands name a host texture (e.g. a legacy aliasing/UAV
+    /// barrier): keep the `HostTexture` alive until the list resets (`#4011`).
+    pub(crate) fn holds_texture(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        self.mark_dirty(DIRTY_NAMED);
+        self.named
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(std::sync::Arc::as_ptr(copy) as usize)
+            .or_insert_with(|| Named::of(copy));
     }
 
     /// The list's commands name the twin of a depth texture (a view of it,
@@ -14170,6 +14372,7 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+        self.mark_dirty(DIRTY_BACKS_WRITES);
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
@@ -14242,6 +14445,7 @@ impl HostList {
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
+        self.mark_dirty(DIRTY_BACKS_WRITES);
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
@@ -14249,12 +14453,13 @@ impl HostList {
     /// (`crate::list`'s cut there): its submission signals the host queue's
     /// fence behind it, and the write counts from that signal.
     pub(crate) fn end_at_write(&self) {
+        self.mark_dirty(DIRTY_ENDS_AT_WRITE);
         self.deferred().ends_at_write = true;
     }
 
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
-        self.deferred().ends_at_write
+        self.has_dirty(DIRTY_ENDS_AT_WRITE) && self.deferred().ends_at_write
     }
 
     /// Whether `run_deferred` would do nothing and the list has no bottom-of-pipe write mark.
@@ -14603,6 +14808,7 @@ impl HostList {
         if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
             return false;
         }
+        self.mark_dirty(DIRTY_OPEN_USES);
         d.open_uses.push(object.clone());
         drop(d);
         #[cfg(feature = "diagnostics")]
@@ -14621,6 +14827,9 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if !self.has_dirty(DIRTY_OPEN_USES) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -14777,23 +14986,21 @@ impl HostList {
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        {
-            let mut deferred = self.deferred();
-            // Fills held for a close that did not come; with the check,
-            // those done at the close against their sources now.
-            deferred.at_close.run(false);
-            #[cfg(feature = "diagnostics")]
-            deferred.at_close.check();
-            // Diagnostics: the constants read in the heap view, as a fill
-            // done now would copy them.
-            #[cfg(feature = "diagnostics")]
-            deferred.heap_constants.take();
-            // Diagnostics, with the fed heap's check: what the list reads in
-            // the fed heap against what went up, before this submission's
-            // copies are sent.
-            #[cfg(feature = "diagnostics")]
-            deferred.fed_reads.check();
-        }
+        let mut deferred = self.deferred();
+        // Fills held for a close that did not come; with the check,
+        // those done at the close against their sources now.
+        deferred.at_close.run(false);
+        #[cfg(feature = "diagnostics")]
+        deferred.at_close.check();
+        // Diagnostics: the constants read in the heap view, as a fill
+        // done now would copy them.
+        #[cfg(feature = "diagnostics")]
+        deferred.heap_constants.take();
+        // Diagnostics, with the fed heap's check: what the list reads in
+        // the fed heap against what went up, before this submission's
+        // copies are sent.
+        #[cfg(feature = "diagnostics")]
+        deferred.fed_reads.check();
         self.local_shadow.submitted();
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
@@ -14805,7 +15012,8 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        for step in &self.deferred().copies {
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
+        for step in &deferred.copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -14838,10 +15046,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -14875,10 +15085,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -14912,37 +15124,39 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.mark_dirty(DIRTY_CARD_CLOSED);
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        batch.card_copies.push(CardCopy {
+                                            src: source.clone(),
+                                            from,
+                                            dst: shadow.clone(),
+                                            to,
+                                            len: (b - a) as u64,
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.mark_dirty(DIRTY_CARD_CLOSED);
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    batch.card_copies.push(CardCopy {
-                                        src: source.clone(),
-                                        from,
-                                        dst: shadow.clone(),
-                                        to,
-                                        len: (b - a) as u64,
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -15592,9 +15806,20 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        // Poll every 1 s so a TDR/device removal surfaces cleanly instead of
+        // hanging forever (upstream larp #3372).
+        loop {
+            // SAFETY: an event of ours.
+            if unsafe { WaitForSingleObject(event, 1_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+                return;
+            }
+            if let Some(host) = host()
+                // SAFETY: plain device query.
+                && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+            {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+        }
     }
 }
 
@@ -16456,10 +16681,19 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        PREP_STAGE_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::submitahead::line(frames);
+            let pf = PREP_STAGE_FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+            let st: [f64; 7] =
+                std::array::from_fn(|i| PREP_STAGES_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / pf);
+            tracing::info!(
+                "prep breakdown (ms/frame over {pf:.0} frames): ask_once={:.2} lists={:.2} flush_snap={:.2} \
+                 tex_obj={:.2} copy_send={:.2} card_before={:.2} | execute={:.2}",
+                st[0], st[1], st[2], st[3], st[4], st[5], st[6],
+            );
+            crate::submitahead::line(pf);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -17953,6 +18187,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::title_heap(&self.device, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -18002,6 +18237,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        crate::residency::title_heap(&self.device, &heap);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -19779,6 +20015,82 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
+    fn shared_holds_count_only_in_diagnostics_and_never_order_lists() {
+        let mut a = Touch::default();
+        let mut b = Touch::default();
+        a.held.insert(1);
+        b.reads.insert(2, TouchRanges::One((0, 8)));
+        assert!(!meet(&a, &b).held);
+        b.steps.insert(1, TouchRanges::One((0, 8)));
+        for shared in [meet(&a, &b), meet(&b, &a)] {
+            assert!(!shared.order && !shared.ranges && !shared.textures);
+            assert_eq!(shared.held, cfg!(feature = "diagnostics"));
+        }
+    }
+
+    #[test]
+    fn a_shared_bracket_does_not_hide_a_later_texture_write() {
+        let read = TexUse { write: false, bracket: false };
+        let mut a = Touch::default();
+        let mut b = Touch::default();
+        for k in 1..=2 {
+            a.textures.insert(k, read);
+            b.textures.insert(k, read);
+        }
+        b.textures.insert(3, TexUse { write: true, bracket: false });
+        assert!(!meet(&b, &a).order);
+
+        let mut keys = a.textures.keys().copied();
+        let first = keys.next().unwrap();
+        let last = keys.next().unwrap();
+        b.textures.get_mut(&first).unwrap().bracket = true;
+        for shared in [meet(&a, &b), meet(&b, &a)] {
+            assert!(shared.order && !shared.textures);
+        }
+
+        a.textures.get_mut(&last).unwrap().write = true;
+        for shared in [meet(&a, &b), meet(&b, &a)] {
+            assert!(shared.order && shared.textures);
+        }
+    }
+
+    #[test]
+    fn relay_stops_at_first_wait_and_reuses_the_empty_batch() {
+        let fences = [None, Some((1, 7)), Some((0, 2))];
+        let mut inspected = 0;
+        assert_eq!(landable(fences.into_iter().inspect(|_| inspected += 1), [2, 6]), 1);
+        assert_eq!(inspected, 2);
+        let mut pending = vec![1, 2, 3];
+        let mut ready = Vec::with_capacity(4);
+        let spare = ready.as_ptr();
+        let original = pending.as_ptr();
+        take_landed(&mut pending, 1, &mut ready);
+        assert_eq!(ready, [1]);
+        assert_eq!(pending, [2, 3]);
+        assert_eq!(ready.as_ptr(), spare);
+        ready.clear();
+        take_landed(&mut pending, 2, &mut ready);
+        assert_eq!(ready, [2, 3]);
+        assert_eq!(ready.as_ptr(), original);
+        assert!(pending.is_empty());
+        assert_eq!(pending.as_ptr(), spare);
+
+        let mut cold = Vec::new();
+        take_landed(&mut ready, 2, &mut cold);
+        assert_eq!(cold, [2, 3]);
+        assert!(ready.is_empty());
+        assert_eq!(ready.as_ptr(), original);
+
+        let mut burst = Vec::with_capacity(64);
+        burst.push(9);
+        let before = burst.capacity();
+        take_landed(&mut burst, 1, &mut ready);
+        assert_eq!(ready, [9]);
+        assert!(burst.is_empty());
+        assert_eq!(burst.capacity(), before);
+    }
+
+    #[test]
     fn range_conflicts_preserve_other_cross_queue_flags() {
         let mut a = Touch::default();
         let mut b = Touch::default();
@@ -19796,13 +20108,29 @@ mod lazy_touch_and_submit_tests {
         a.textures.insert(3, TexUse { write: false, bracket: false });
         b.textures.insert(3, TexUse { write: true, bracket: false });
         for shared in [meet(&a, &b), meet(&b, &a)] {
-            assert!(shared.order && shared.ranges && shared.held && shared.textures);
+            assert!(shared.order && shared.ranges && shared.textures);
+            assert_eq!(shared.held, cfg!(feature = "diagnostics"));
         }
     }
 
     #[test]
+    fn resting_reads_skip_the_lookup_only_until_the_first_move() {
+        let dirty = std::sync::atomic::AtomicU32::new(DIRTY_NAMED);
+        let rest = 0xc0 | 0x800; // shader read and copy source
+        assert_eq!(own_target(&dirty, rest, 0xc0), None);
+        assert_eq!(own_target(&dirty, rest, 0x800), None);
+        assert_eq!(dirty.load(Ordering::Relaxed), DIRTY_NAMED);
+
+        assert_eq!(own_target(&dirty, rest, 0x400), Some(0x400)); // copy destination
+        assert_eq!(own_target(&dirty, rest, 0xc0), Some(rest));
+        assert_eq!(own_target(&dirty, 0, 0), Some(0));
+        assert_eq!(dirty.swap(0, Ordering::Relaxed), DIRTY_NAMED | DIRTY_AWAY);
+        assert_eq!(own_target(&dirty, rest, rest), None);
+    }
+
+    #[test]
     fn dirty_masks_keep_every_field_until_the_recording_is_cleared() {
-        let dirty = std::sync::atomic::AtomicU16::new(0);
+        let dirty = std::sync::atomic::AtomicU32::new(0);
         for (a, b) in [(DIRTY_NAMED, DIRTY_ENTRIES), (DIRTY_CARD_READS, DIRTY_CARD_CONSTANTS)] {
             for first in [a, b] {
                 mark_fields(&dirty, DIRTY_SCRATCH);

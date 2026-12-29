@@ -2,8 +2,8 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
-// v0.4.15 introduced the shared launcher/core build stamp.
-const FIRST_PAIRED_BUILD: &str = "0.4.15";
+// v0.3.0 introduces Buri's paired launcher/core auto-updater builds.
+const FIRST_PAIRED_BUILD: &str = "0.3.0";
 
 pub(super) fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
@@ -11,11 +11,15 @@ pub(super) fn stable(tag: &str) -> Option<SemVer> {
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
-    let version = stable(tag).context("Choose a stable release tag such as v0.6.2")?;
+    rollback_version_from(tag, CURRENT_VERSION)
+}
+
+fn rollback_version_from(tag: &str, current: &str) -> Result<SemVer> {
+    let version = stable(tag).context("Choose a stable release tag such as v0.3.0")?;
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
-            && version < parse_semver(CURRENT_VERSION).context("Invalid launcher version")?,
-        "Choose an older VODKA release from v{FIRST_PAIRED_BUILD} onward"
+            && version < parse_semver(current).context("Invalid launcher version")?,
+        "Choose an older Buri release from v{FIRST_PAIRED_BUILD} onward"
     );
     Ok(version)
 }
@@ -129,9 +133,13 @@ pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
 }
 
 fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
+    eligible_for(source, releases, CURRENT_VERSION)
+}
+
+fn eligible_for(source: Source, releases: Vec<GitHubRelease>, current: &str) -> Vec<UpdateInfo> {
     let mut versions = std::collections::BTreeMap::new();
     for release in releases {
-        if let Ok(version) = rollback_version(&release.tag_name)
+        if let Ok(version) = rollback_version_from(&release.tag_name, current)
             && let Ok(info) = info(source, release, None)
         {
             versions.entry(version).or_insert(info);
@@ -201,7 +209,11 @@ pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
-    let version = rollback_version(tag)?;
+    verify_pair_for(tag, core, launcher, CURRENT_VERSION)
+}
+
+fn verify_pair_for(tag: &str, core: &[u8], launcher: &[u8], current: &str) -> Result<()> {
+    let version = rollback_version_from(tag, current)?;
     ensure!(
         build_stamp(core)? == build_stamp(launcher)?,
         "Launcher and runner builds do not match"
@@ -250,28 +262,28 @@ mod tests {
     #[test]
     fn accepts_only_canonical_paired_older_versions() {
         for tag in [
-            "0.5.0",
-            "v0.5",
-            "v00.5.0",
-            "V0.5.0",
-            "v0.5.0 ",
-            "v0.5.0/../",
-            "v0.5.0+local",
-            "v0.5.1-beta",
-            "v0.4.14",
+            "0.3.0",
+            "v0.3",
+            "v00.3.0",
+            "V0.3.0",
+            "v0.3.0 ",
+            "v0.3.0/../",
+            "v0.3.0+local",
+            "v0.3.1-beta",
+            "v0.2.9",
             "v999.0.0",
-            &format!("v{CURRENT_VERSION}"),
+            "v0.6.0",
         ] {
-            assert!(rollback_version(tag).is_err(), "{tag}");
+            assert!(rollback_version_from(tag, "0.6.0").is_err(), "{tag}");
         }
-        assert!(rollback_version("v0.4.15").is_ok());
+        assert!(rollback_version_from("v0.3.0", "0.6.0").is_ok());
     }
 
     #[test]
     fn history_excludes_incomplete_drafts_and_duplicates_and_sorts_numerically() {
         let source = Source::GitHub;
         let mut input: Vec<_> = [
-            "v0.4.15", "v0.5.0", "v0.4.15", "v0.4.10", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4",
+            "v0.3.0", "v0.4.0", "v0.3.0", "v0.2.0", "v0.4.1", "v0.4.2", "v0.4.3", "v0.4.4",
         ]
         .map(|tag| fixture(source, tag))
         .into();
@@ -280,11 +292,11 @@ mod tests {
         input[6].assets.pop();
         input[7].assets.remove(0);
         assert_eq!(
-            eligible(source, input)
+            eligible_for(source, input, "0.6.0")
                 .into_iter()
                 .map(|i| i.latest_version)
                 .collect::<Vec<_>>(),
-            ["0.5.0", "0.4.15"]
+            ["0.4.0", "0.3.0"]
         );
     }
 
@@ -327,10 +339,10 @@ mod tests {
         for word in [0xfeef04bdu32, 0x10000, 5, 0, 5, 0] {
             exe.extend(word.to_le_bytes());
         }
-        verify_pair("v0.5.0", core, &exe).unwrap();
-        assert!(verify_pair("v0.5.1", core, &exe).is_err());
+        verify_pair_for("v0.5.0", core, &exe, "0.6.0").unwrap();
+        assert!(verify_pair_for("v0.5.1", core, &exe, "0.6.0").is_err());
         exe[20] = b'f';
-        assert!(verify_pair("v0.5.0", core, &exe).is_err());
+        assert!(verify_pair_for("v0.5.0", core, &exe, "0.6.0").is_err());
         assert!(build_stamp(b"MZ...VODKA-BUILD-ID:dev;").is_err());
     }
 
@@ -339,7 +351,7 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "html_url":"https://github.com/kindurik/Buri/releases/tag/v0.5.0"
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;
@@ -354,13 +366,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_history_falls_through_and_is_distinct_from_network_failure() {
-        let entries = previous_releases_with(|source| match source {
-            Source::Vodka => Ok(Vec::new()),
-            Source::GitHub => bail!("HTTP 451"),
-            Source::Mirror => Ok(vec![info(source, fixture(source, "v0.5.0"), None)?]),
+    fn empty_history_is_distinct_from_network_failure() {
+        let entries = previous_releases_with(|source| {
+            assert_eq!(source, Source::GitHub);
+            Ok(vec![info(source, fixture(source, "v0.5.0"), None)?])
         }).unwrap();
-        assert_eq!(entries[0].source, Source::Mirror.name());
+        assert_eq!(entries[0].source, Source::GitHub.name());
         assert!(previous_releases_with(|_| Ok(Vec::new())).unwrap().is_empty());
         assert!(previous_releases_with(|_| bail!("offline")).is_err());
     }

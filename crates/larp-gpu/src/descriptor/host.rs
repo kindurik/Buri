@@ -21,7 +21,7 @@ use crate::shadow::UploadUnavailable;
 /// first bind is recorded. Only live primary depth views need a second
 /// twin. A missing description selects plane zero.
 pub(crate) fn has_registered_depth_plane_uav(resource: usize) -> bool {
-    let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = super::VIEWS.read().unwrap_or_else(|e| e.into_inner());
     views.by_resource.get(&resource).is_some_and(|indices| {
         indices.iter().any(|&i| {
             let view = &views.list[i as usize].0;
@@ -1566,18 +1566,18 @@ impl DynamicSlots {
         given
     }
 
-    /// Takes resources from slots that are still allocated. The caller holds
-    /// the allocator lock until it also clears the range.
-    fn take_kept<T>(
+    /// Takes resources from slots that are still allocated, appending them to
+    /// `out`. The caller holds the allocator lock until it also clears the range.
+    fn take_kept_into<T>(
         &self,
         start: usize,
         end: usize,
         base: usize,
         kept_bits: &[std::sync::atomic::AtomicU64],
         kept: &[Mutex<Option<T>>],
-    ) -> Vec<T> {
+        out: &mut Vec<T>,
+    ) {
         use std::sync::atomic::Ordering::{Acquire, AcqRel};
-        let mut old = Vec::new();
         let mut pos = start;
         while pos < end {
             let w = pos / 64;
@@ -1592,12 +1592,27 @@ impl DynamicSlots {
                     set &= set - 1;
                     let slot = &kept[base + w * 64 + bit];
                     if let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        old.push(resource);
+                        out.push(resource);
                     }
                 }
             }
             pos = w * 64 + hi;
         }
+    }
+
+    /// Takes resources from slots that are still allocated. The caller holds
+    /// the allocator lock until it also clears the range.
+    #[cfg(test)]
+    fn take_kept<T>(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        kept_bits: &[std::sync::atomic::AtomicU64],
+        kept: &[Mutex<Option<T>>],
+    ) -> Vec<T> {
+        let mut old = Vec::new();
+        self.take_kept_into(start, end, base, kept_bits, kept, &mut old);
         old
     }
 }
@@ -1772,6 +1787,21 @@ impl HostHeap {
             .as_ref()
             .and_then(|s| s.1.held.get(index as usize))
             .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Monotonic counter bumped whenever any slot's shift value changes (`0`
+    /// means every slot on this heap still has shift `0`).
+    #[inline]
+    pub(crate) fn shifts_gen(&self) -> u64 {
+        self.shifts
+            .as_ref()
+            .map_or(0, |s| s.1.epoch.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Direct slice of cached per-slot raw-buffer shifts for loop-hoisted scans.
+    #[inline]
+    pub(crate) fn shifts_held(&self) -> Option<&[std::sync::atomic::AtomicU8]> {
+        self.shifts.as_ref().map(|s| &*s.1.held)
     }
 
     /// Records the encoded DXIL SRV/UAV shape of host slot `index`.
@@ -2050,20 +2080,33 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.dynamic_base) else {
-            return;
-        };
-        let start = at as usize;
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        if start >= end {
+        self.release_many(&[(first, n)]);
+    }
+
+    /// Gives back a batch of `(first, n)` dynamic ranges under a single
+    /// allocator lock instead of locking per range.
+    pub(crate) fn release_many(&self, ranges: &[(u32, u32)]) {
+        if ranges.is_empty() {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        // Keep extraction and recycling under the same allocator lock so
-        // the next owner can install its resource as soon as it takes the slot.
-        let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
-        guard.clear_range_count(start, end);
-        drop(guard);
+        let mut old = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            // Keep extraction and recycling under the same allocator lock so
+            // the next owner can install its resource as soon as it takes the slot.
+            for &(first, n) in ranges {
+                let Some(at) = first.checked_sub(self.dynamic_base) else {
+                    continue;
+                };
+                let start = at as usize;
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if start >= end {
+                    continue;
+                }
+                guard.take_kept_into(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept, &mut old);
+                guard.clear_range_count(start, end);
+            }
+        }
         for resource in old {
             crate::host::retire(resource);
         }
@@ -3434,6 +3477,9 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     /// Encoded DXIL SRV/UAV shape currently stored in each slot, for O(1)
     /// Tier-3 descriptor-table verification.
     shape: Box<[std::sync::atomic::AtomicU8]>,
+    /// Incremented whenever any slot's shift value changes; `0` means all slots
+    /// are still zero so `refresh_shifts` can skip scanning in O(1).
+    epoch: std::sync::atomic::AtomicU64,
 }
 // SAFETY: `buffer` owns the mapping for as long as `Shifts` lives; a slot's
 // dword has one writer at a time ([`write_shift`]).
@@ -3457,7 +3503,7 @@ impl<B> Shifts<B> {
     fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
         let shape = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held, shape }
+        Self { buffer, card, held, shape, epoch: std::sync::atomic::AtomicU64::new(0) }
     }
 }
 
@@ -3674,6 +3720,7 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
         return;
     }
     held.store(shift as u8, Relaxed);
+    shifts.epoch.fetch_add(1, Relaxed);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
@@ -4733,11 +4780,14 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = crate::mip_bias::adjust(unsafe {
+            let mut desc = crate::mip_bias::adjust(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             });
+            if desc.Filter == D3D12_FILTER_ANISOTROPIC && desc.MaxAnisotropy < 16 {
+                desc.MaxAnisotropy = 16;
+            }
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, 0, None))
@@ -4947,10 +4997,16 @@ impl TextureSide {
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
-                Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
-                None => TextureSide::default(),
-            },
+            View::Unordered(resource, ..) => {
+                let this = *resource as crate::object::This;
+                match crate::resource::host_side(this) {
+                    Some((copy, twin)) => {
+                        let twin = twin.or_else(|| crate::resource::ensure_twin(this));
+                        TextureSide { copy: Some(copy), twin, ..TextureSide::default() }
+                    }
+                    None => TextureSide::default(),
+                }
+            }
             _ => TextureSide::default(),
         }
     }

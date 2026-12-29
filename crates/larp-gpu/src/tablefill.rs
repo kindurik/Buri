@@ -55,6 +55,17 @@ pub(crate) const SRV: u32 = 0;
 pub(crate) const UAV: u32 = 1;
 pub(crate) const CBV: u32 = 2;
 pub(crate) const CLASS_SHIFT: u32 = 16;
+/// Returns the slot count from an immutable `rage_desc_table_layout` header
+/// (u16 at `+8`), or `0` if `layout == 0`.
+#[inline]
+pub(crate) fn layout_slot_count(layout: u64) -> u32 {
+    if layout < 0x10000 {
+        return 0;
+    }
+    // SAFETY: `layout` is a live immutable `rage_desc_table_layout` supplied by a title fill.
+    u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() })
+}
+
 /// The entry's index in the table.
 pub(crate) const INDEX: u32 = 0xFFFF;
 

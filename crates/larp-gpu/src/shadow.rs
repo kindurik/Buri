@@ -284,6 +284,14 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+/// Tighter `Pool::Copies` VRAM ceiling on <= 6 GiB cards so mirrored CPU/GPU
+/// buffers created during world load stay in system RAM instead of gobbling
+/// 300+ MiB of VRAM and forcing WDDM PCIe paging once textures fill up.
+const CARD_MOST_SIX_GIB: u64 = 96 << 20;
+
+fn card_most() -> u64 {
+    if crate::cardmem::six_gib_budget() { CARD_MOST_SIX_GIB } else { CARD_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -379,7 +387,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -586,6 +594,13 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     }
     any_dirty.swap(false, Ordering::AcqRel);
     true
+}
+
+/// Lock-free check whether any card-memory buffer currently has dirty ranges
+/// or active relay sends to sweep.
+#[inline]
+pub(crate) fn any_card_dirty() -> bool {
+    card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT)
 }
 
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
@@ -5089,8 +5104,8 @@ pub(crate) fn try_find_with_span(
 ) -> Result<Option<(Arc<Shadow>, u64, u64, u64)>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     if crate::pieces::holds(address, len) {
-        return Ok(crate::pieces::answer(address)
-            .map(|s| (s, address, address.saturating_add(1), end)));
+        return Ok(crate::pieces::answer_with_span(address)
+            .map(|(s, from, until)| (s, from, until, until)));
     }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {
@@ -5108,7 +5123,7 @@ pub(crate) fn try_find_with_span(
             if let Some(shadow) = &entry.shadow {
                 if entry.object.is_none() {
                     let until = next_start_above(&map, address);
-                    if shadow.fed {
+                    if shadow.fed || !shadow.carded() || shadow.len <= (4 << 20) {
                         #[cfg(feature = "diagnostics")]
                         KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
                         keep(Kept {
@@ -5123,7 +5138,8 @@ pub(crate) fn try_find_with_span(
                     return Ok(Some((shadow.clone(), from, until, entry.end)));
                 }
                 if let Some(object) = &entry.object && object.in_class() {
-                    return Ok(Some((shadow.clone(), address, address.saturating_add(1), end)));
+                    let until = next_start_above(&map, address);
+                    return Ok(Some((shadow.clone(), from, until, entry.end)));
                 }
             }
         }
@@ -5613,7 +5629,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
                 // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                if entry.object.is_none() && (shadow.fed || !shadow.carded() || shadow.len <= (4 << 20)) {
                     let until = next_start_above(&map, address);
                     #[cfg(feature = "diagnostics")]
                     KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
@@ -5764,6 +5780,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            // Register carded shadows in `CARDED` before publishing `entry.shadow`
+            // so concurrent readers cannot refresh and submit before `card_dirty`
+            // sees the buffer (upstream larp #5561).
+            if copy.card.is_some() {
+                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match (direct, sends) {
@@ -5773,9 +5795,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             }
             if let Some(old) = old {
                 crate::host::retire(old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
             }
             crate::cardmem::placeline::note(copy);
             note_small(copy);
@@ -6411,7 +6430,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)

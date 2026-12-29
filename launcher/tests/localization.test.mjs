@@ -669,7 +669,7 @@ test('the shared shell keeps preparation results and cancellation available duri
     }
   }
   assert.match(read('../src/shell.ts'), /launchNotices\(\)/)
-  assert.match(read('../src/pages/settings.ts'), /renderProfileControls\(\)/)
+  assert.match(read('../src/shell.ts'), /renderProfileControls\(\)/)
 })
 
 test('shader replacements folder help and bundled-folder notice are translated in all 13 locales', async () => {
@@ -1539,7 +1539,7 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
       'The VODKA executable needs a parent directory',
     ]) {
       if (code !== 'en') assert.notEqual(t(message), message, code)
-      assert.match(t(message), /VODKA/)
+      assert.match(t(message), /Buri/)
     }
     const error = state.profileError('profile-field:' + JSON.stringify([
       'invalid', 'settings.crowd_density', '"55%"', '"50%", "65%"',

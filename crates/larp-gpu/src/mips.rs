@@ -240,6 +240,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_TYPELESS, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM,
+    DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM,
+};
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
@@ -864,6 +868,64 @@ fn levels_of(r: &Record) -> u32 {
     crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
 }
 
+/// Minimum top-mip dimension (width or height) for channel-aware BC4/BC5 mip-0 trimming.
+const AUX_MIP_MIN_EXTENT: u64 = 1024;
+/// Minimum total mip levels required before trimming mip 0 on BC4/BC5 maps.
+const AUX_MIP_MIN_LEVELS: u32 = 5;
+
+/// True for BC4 (1-channel roughness/AO/mask) and BC5 (2-channel XY normal map) formats.
+/// Never matches sRGB or linear color/albedo/decal/UI formats (`BC7`, `BC1`, `BC3`, `RGBA8`).
+#[inline]
+fn is_aux_bc4_bc5(format: u32) -> bool {
+    matches!(
+        format as i32,
+        x if x == DXGI_FORMAT_BC4_TYPELESS.0
+            || x == DXGI_FORMAT_BC4_UNORM.0
+            || x == DXGI_FORMAT_BC4_SNORM.0
+            || x == DXGI_FORMAT_BC5_TYPELESS.0
+            || x == DXGI_FORMAT_BC5_UNORM.0
+            || x == DXGI_FORMAT_BC5_SNORM.0
+    )
+}
+
+/// Channel-aware mip floor for streamed textures on `<= 6 GiB` cards:
+/// keeps 100% of albedo/diffuse/color/decal/UI textures (`BC7`, `BC1`, `BC3`, `RGBA8`)
+/// at full resolution while trimming only mip 0 (`floor = 1`, -75% VRAM) on large
+/// (`>= 1024px`) single-slice 2D BC5 normal and BC4 roughness/AO/mask maps.
+fn aux_mip_floor_for(six_gib: bool, cpu_read: bool, shifted: bool, key: &[u32; 14], mips: u32) -> u32 {
+    if !six_gib || cpu_read || shifted || mips < AUX_MIP_MIN_LEVELS {
+        return 0;
+    }
+    if key[0] != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 {
+        return 0;
+    }
+    let slices = key[7] & 0xFFFF;
+    let samples = key[9];
+    if slices > 1 || samples > 1 {
+        return 0;
+    }
+    let width = (u64::from(key[5]) << 32) | u64::from(key[4]);
+    let height = u64::from(key[6]);
+    if width.max(height) < AUX_MIP_MIN_EXTENT || !is_aux_bc4_bc5(key[8]) {
+        return 0;
+    }
+    1
+}
+
+fn aux_mip_floor(range: &Range, key: &[u32; 14], mips: u32) -> u32 {
+    let floor = aux_mip_floor_for(crate::cardmem::six_gib_budget(), range.cpu_read, range.shifted, key, mips);
+    if floor > 0 {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                min_extent = AUX_MIP_MIN_EXTENT,
+                "mips: channel-aware BC4/BC5 auxiliary mip-0 trim active on <=6GB (albedo/color kept full res)"
+            );
+        });
+    }
+    floor
+}
+
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
@@ -888,8 +950,15 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
+    let floor = aux_mip_floor(range, &key, mips);
+    let first = if floor > 0 && mips > 0 {
+        range.first.max(floor).min(mips - 1)
+    } else {
+        range.first
+    };
+    record.target = first;
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, first, (first, mips.max(first)));
         insert(m, record)
     })
 }
@@ -1027,6 +1096,9 @@ pub fn set_levels(handle: u64, first: u32) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let mips = levels_of(r);
+        let floor = aux_mip_floor(&r.range, &r.key, mips);
+        let first = if floor > 0 && mips > 0 { first.max(floor).min(mips - 1) } else { first };
         add(if first < r.target { GROWN } else { SHRUNK }, 1);
         let new = level_delta(r, first);
         open_change(&mut m.store, r, first, new);
@@ -1035,11 +1107,11 @@ pub fn set_levels(handle: u64, first: u32) {
 
 /// Whether the front end makes the storage reads of the handle's open
 /// change: not for one whose texture was found in the store (but with
-/// [`kept_check`], which reads it to compare). A handle not known reads, as
-/// before ([`read_into`] counts it).
+/// [`kept_check`], which reads it to compare) or whose level range is empty
+/// (e.g. a mip-0 growth clamped by channel-aware BC4/BC5 trimming).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips_read(|m| match m.map(|m| mip_record_ref(m, handle)) {
-        Some(Ok(r)) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Some(Ok(r)) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && (c.found || c.new.0 >= c.new.1)),
         _ => true,
     })
 }
@@ -2138,7 +2210,14 @@ fn detile(
         }
     }
     if pieces.is_empty() {
-        d.misplaced = true;
+        // When channel-aware BC4/BC5 mip-0 trimming clamps `new.0` past a
+        // mip-0-only storage read chunk, ignore that chunk cleanly.
+        let skipped_top = new.0 > shift
+            && new.0 < layout.desc.mips + shift
+            && end <= place(layout, new.0 - shift, 0).0;
+        if !skipped_top && new.0 < new.1 {
+            d.misplaced = true;
+        }
         return d;
     }
     // Each piece's footprint in the upload memory, from its start.
@@ -2549,7 +2628,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+    crate::texevents::handle_shows(handle, r.key, first, shape, hosted, r.loaded.is_some());
     queued.extend(ops);
 }
 
@@ -2770,10 +2849,16 @@ impl Store {
         let mut free = heaps.saturating_sub(taken) + going;
         // Over the target, stop dropping kept textures at a floor: dropping
         // every kept mip makes the streamer load the same near textures
-        // again on the next look (visible as interior texture pop-in and
-        // shimmer). The floor is at most half the kept limit, so the trim
-        // can always free memory. (Adapted from skuza-oss/vodka #516.)
-        let floor = over_budget_floor(kept_floor(self.limit), self.limit);
+        // again on the next look (90k+ evictions/4min on 6 GB). On <= 6 GiB
+        // cards past DXGI budget, keep a tight 48 MiB SLRU hot floor so the
+        // actively viewed scene stays resident instead of thrashing.
+        const KEPT_OVER_BUDGET_FLOOR_SIX_GIB: u64 = 48 << 20;
+        let base_floor = over_budget_floor(kept_floor(self.limit), self.limit);
+        let floor = if f.over_budget() && crate::cardmem::six_gib_budget() {
+            base_floor.min(KEPT_OVER_BUDGET_FLOOR_SIX_GIB)
+        } else {
+            base_floor
+        };
         while self.kept_bytes > floor
             && let Some(why) = drop_reason(self.limit, self.kept_bytes, Some(Room { free, asked }))
         {
@@ -3046,9 +3131,10 @@ const COMPACT_CALM_TEXTURES: usize = 12;
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-/// When DXGI VRAM usage has crossed budget (`at_budget`), also consider
-/// heaps up to 65% full so fragmented 16 MiB pools can empty and return VRAM.
-const SPARSE_MILLI_AT_BUDGET: u64 = 650;
+/// When DXGI VRAM usage has crossed budget (`at_budget`), only target heaps
+/// below 45% full so compaction actually empties whole 16 MiB blocks instead
+/// of thrashing 60-65% full heaps with `NoFit`/`Rejected` copy storms.
+const SPARSE_MILLI_AT_BUDGET: u64 = 450;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
@@ -3456,11 +3542,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let (Some(shape), Some(hosted)) = (shape, hosted)
         {
             if job.is_some() {
-                crate::texevents::handle_shows(handle, key, 0, shape, hosted);
+                crate::texevents::handle_shows(handle, key, 0, shape, hosted, true);
             } else {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-                crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+                crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone(), true);
                 queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
             }
         }
@@ -3633,15 +3719,21 @@ pub(crate) enum AtHandle {
     /// A loaded handle: an object whose texture is this one, in this
     /// resting state (a host resource state).
     Loaded(ID3D12Resource, u32),
-    /// Refused (said).
-    Refused,
+    /// A loaded handle with no texture to show (said): an object with no host
+    /// copy, as any other texture object whose texture the host refuses.
+    Bare,
 }
 
 /// An object of description `words` in initial layout `layout` (the title's
 /// barrier layout) asked for at `handle`. At a loaded handle the object
-/// names the handle from here until [`object_gone`] (also when its texture
-/// cannot be made: then it is gone here).
+/// names the handle from here until [`object_gone`], with a texture or
+/// without ([`AtHandle::Bare`]).
 pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHandle {
+    let named = |r: &mut Record| {
+        if let Some(l) = r.loaded.as_mut() {
+            l.objects += 1;
+        }
+    };
     let hosted = with_mips(|m| {
         let r = match record(m, handle) {
             Ok(r) => r,
@@ -3672,11 +3764,12 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             premise(OTHER_DESC, || {
                 format!(
                     "a resource object asked for at loaded handle {handle:#x} (texture {texinfo:#x}) with description \
-                     {words:x?}, not the handle's {:x?}: refused",
+                     {words:x?}, not the handle's {:x?}: given one with no host copy",
                     r.key
                 )
             });
-            return Err(AtHandle::Refused);
+            named(r);
+            return Err(AtHandle::Bare);
         }
         // The layouts that write: render target, unordered access, depth
         // write, copy and resolve destination, and the queue-specific
@@ -3691,12 +3784,13 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             });
         }
         let Some((_, _, hosted)) = r.shown.clone() else {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, which has no texture: refused"));
-            return Err(AtHandle::Refused);
+            premise(PLACE, || {
+                format!("a resource object asked for at loaded handle {handle:#x}, which has no texture: given one with no host copy")
+            });
+            named(r);
+            return Err(AtHandle::Bare);
         };
-        if let Some(l) = r.loaded.as_mut() {
-            l.objects += 1;
-        }
+        named(r);
         Ok(hosted)
     });
     let hosted = match hosted {
@@ -3720,15 +3814,19 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
         None => {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));
-            object_gone(handle);
-            AtHandle::Refused
+            premise(PLACE, || {
+                format!(
+                    "a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: \
+                     given one with no host copy"
+                )
+            });
+            AtHandle::Bare
         }
     }
 }
 
 /// The layer's object at loaded handle `handle` is gone (the title's last
-/// Release landed, or the object was refused): it names the handle no
+/// Release landed, or it was never handed out): it names the handle no
 /// more.
 pub(crate) fn object_gone(handle: u64) {
     with_mips(|m| {
@@ -4726,6 +4824,65 @@ mod kept_limit_tests {
         assert_eq!(over_budget_floor(0, 512 << 20), 0);
         assert_eq!(over_budget_floor(384 << 20, 0), 0);
     }
+
+    #[test]
+    fn channel_aware_aux_mip_floor_trims_only_large_2d_bc4_bc5_on_six_gib() {
+        use super::aux_mip_floor_for;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC4_TYPELESS, DXGI_FORMAT_BC4_UNORM,
+            DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM,
+            DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
+        };
+        let make_key = |dim: i32, w: u64, h: u32, slices: u16, fmt: i32, samples: u32| -> [u32; 14] {
+            let mut k = [0u32; 14];
+            k[0] = dim as u32;
+            k[4] = w as u32;
+            k[5] = (w >> 32) as u32;
+            k[6] = h;
+            k[7] = u32::from(slices) | (11u32 << 16);
+            k[8] = fmt as u32;
+            k[9] = samples;
+            k
+        };
+        let dim2 = D3D12_RESOURCE_DIMENSION_TEXTURE2D.0;
+        let dim3 = D3D12_RESOURCE_DIMENSION_TEXTURE3D.0;
+
+        // Trimmed by 1 mip: >= 1024px 2D single-slice BC4/BC5 (typed or typeless) on <= 6 GiB.
+        for fmt in [
+            DXGI_FORMAT_BC5_UNORM.0,
+            DXGI_FORMAT_BC5_TYPELESS.0,
+            DXGI_FORMAT_BC5_SNORM.0,
+            DXGI_FORMAT_BC4_UNORM.0,
+            DXGI_FORMAT_BC4_TYPELESS.0,
+        ] {
+            let k2048 = make_key(dim2, 2048, 2048, 1, fmt, 1);
+            assert_eq!(aux_mip_floor_for(true, false, false, &k2048, 11), 1);
+            // Cards > 6 GiB stay completely untouched.
+            assert_eq!(aux_mip_floor_for(false, false, false, &k2048, 11), 0);
+        }
+        // Protected: sRGB & linear albedo/color/decal formats stay full resolution (0 drop).
+        for fmt in [
+            DXGI_FORMAT_BC7_UNORM_SRGB.0,
+            DXGI_FORMAT_BC7_UNORM.0,
+            DXGI_FORMAT_BC7_TYPELESS.0,
+            DXGI_FORMAT_BC1_UNORM_SRGB.0,
+        ] {
+            let k2048 = make_key(dim2, 2048, 2048, 1, fmt, 1);
+            assert_eq!(aux_mip_floor_for(true, false, false, &k2048, 11), 0);
+        }
+        // Protected: small (<1024), few mips (<5), arrays, cubes, 3D, MSAA, cpu_read, shifted.
+        let bc5 = DXGI_FORMAT_BC5_UNORM.0;
+        assert_eq!(aux_mip_floor_for(true, false, false, &make_key(dim2, 512, 512, 1, bc5, 1), 10), 0);
+        assert_eq!(aux_mip_floor_for(true, false, false, &make_key(dim2, 2048, 2048, 1, bc5, 1), 4), 0);
+        assert_eq!(aux_mip_floor_for(true, false, false, &make_key(dim2, 2048, 2048, 6, bc5, 1), 11), 0);
+        assert_eq!(aux_mip_floor_for(true, false, false, &make_key(dim3, 1024, 1024, 1, bc5, 1), 11), 0);
+        assert_eq!(aux_mip_floor_for(true, false, false, &make_key(dim2, 2048, 2048, 1, bc5, 4), 11), 0);
+        assert_eq!(aux_mip_floor_for(true, true, false, &make_key(dim2, 2048, 2048, 1, bc5, 1), 11), 0);
+        assert_eq!(aux_mip_floor_for(true, false, true, &make_key(dim2, 2048, 2048, 1, bc5, 1), 11), 0);
+    }
 }
 
 #[cfg(test)]
@@ -4861,5 +5018,33 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+#[cfg(test)]
+mod bare_object_tests {
+    use super::*;
+
+    const DESC: [u32; 14] = [0; 14];
+
+    fn handle_without_texture() -> u64 {
+        let handle = hand_out_loaded(&Loaded { texture: 0, desc: DESC, memory: 0, size: 0, row_prefix_len: 0 });
+        assert!(is_loaded(handle));
+        field_names(handle, true);
+        handle
+    }
+
+    #[test]
+    fn an_object_without_a_texture_names_the_handle_until_it_goes() {
+        let handle = handle_without_texture();
+        assert!(matches!(object_asked(handle, &DESC, 0), AtHandle::Bare));
+        let mut other = DESC;
+        other[4] = 64;
+        assert!(matches!(object_asked(handle, &other, 0), AtHandle::Bare));
+        field_names(handle, false);
+        object_gone(handle);
+        assert!(is_loaded(handle), "the second object still names it");
+        object_gone(handle);
+        assert!(!is_loaded(handle), "released with its last object");
     }
 }

@@ -38,10 +38,12 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod inflate_cache;
+mod level;
 mod scratch;
 mod stats;
 mod store;
 
+use level::set_worker_priority;
 use scratch::Scratch;
 use stats::{Phase, Served, Stamp};
 
@@ -763,18 +765,6 @@ fn active_priority(base: i32, burst: bool, adaptive: bool, boost: ReadBoost, lar
     }
 }
 
-fn set_worker_priority(priority: i32, burst: bool) -> bool {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-    // SAFETY: the pseudo-handle refers to this worker.
-    if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(priority, burst, %error, "dstorage: setting worker priority failed");
-        false
-    } else {
-        true
-    }
-}
-
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     crate::modules::placement::bind_background_ecores(true);
@@ -793,21 +783,26 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     };
     let adaptive = auto && (burst || reader < 2);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
-    let mut current = base;
-    let _ = set_worker_priority(base, burst);
+    // Stay at least at `level::holding()` (NORMAL on native Windows) while
+    // waiting on or holding the shared scheduler/mip locks so the frame never
+    // stalls behind a BELOW_NORMAL worker; drop to `active_priority` for I/O
+    // and decompression alone.
+    let rest = base.max(level::holding());
+    let mut current = rest;
+    let _ = set_worker_priority(rest, burst);
     let mut lanes = scheduler.lock();
     loop {
         let mut job = match lanes.start_for(burst, &scheduler.work) {
             Some(job) => job,
             None => {
-                if current != base {
+                if current != rest {
                     // Don't hold lanes across a priority change. Recheck the
                     // predicate before sleeping so Submit cannot lose a wake.
                     drop(lanes);
-                    let restored = set_worker_priority(base, burst);
+                    let restored = set_worker_priority(rest, burst);
                     lanes = scheduler.lock();
                     if restored {
-                        current = base;
+                        current = rest;
                         continue;
                     }
                     // Avoid spinning when the OS rejects demotion; retry on the
@@ -847,12 +842,16 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             );
             Err(E_PANICKED)
         });
-        // Only the shared-core starvation escape ends here. On larger hosts
-        // both leading primaries keep their boost through staging and landing.
-        if !allow_above_normal && adaptive && current > base && current > THREAD_PRIORITY_NORMAL
-            && set_worker_priority(base, burst)
-        {
-            current = base;
+        // Read/decode is over: lift back to at least `rest` before taking the
+        // shared scheduler/mip locks, while ending shared-core ABOVE_NORMAL
+        // starvation escape on <=16T hosts.
+        let post_read = if !allow_above_normal && adaptive && current > base && current > THREAD_PRIORITY_NORMAL {
+            rest
+        } else {
+            current.max(rest)
+        };
+        if post_read != current && set_worker_priority(post_read, burst) {
+            current = post_read;
         }
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -2018,7 +2017,9 @@ fn into_destination(
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
     // faults into the guard instead of failing the write.
-    larp_gpu::kernel_write_begins(request.destination as usize, len);
+    // Lift priority around the GPU write-watch/texture locks so a BELOW_NORMAL
+    // worker cannot stall frame submission (`level`).
+    level::with_the_title(|| larp_gpu::kernel_write_begins(request.destination as usize, len));
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -2027,7 +2028,7 @@ fn into_destination(
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    larp_gpu::kernel_wrote(request.destination as usize, len);
+    level::with_the_title(|| larp_gpu::kernel_wrote(request.destination as usize, len));
     #[cfg(test)]
     inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));
     done.map(drop)

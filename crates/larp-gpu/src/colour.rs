@@ -52,15 +52,16 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
-    /// PengVIn's defaults, measured from gameplay asphalt, road paint, and sky.
+    /// Gentler No-RT tuning (adapted from PengVIn's grade) so daylight haze
+    /// clears without crushing No-RT shadows or pushing skies to cobalt blue.
     pub(crate) const DEFAULT: Self = Self {
         enabled: true,
-        temperature: 1.0,
+        temperature: 0.30,
         tint: 0.0,
         saturation: 1.0,
-        vibrance: 0.35,
-        contrast: 1.12,
-        highlights: 0.7,
+        vibrance: 0.14,
+        contrast: 1.03,
+        highlights: 0.85,
     };
 
     const KEYS: [(&'static str, f32, f32); 6] = [

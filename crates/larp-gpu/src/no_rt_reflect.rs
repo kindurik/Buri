@@ -47,6 +47,13 @@ pub(crate) fn is_alpha_volume(container: &[u8]) -> bool {
     contains_bytes(container, b"CS_SpatialFilterAlpha")
 }
 
+/// 2D volumetric fog & light-shaft march (`volumetric_froxel_march.hlsli`):
+/// writes half-res `inscatter` UAVs (`tab1` entries 10 and 12) right before
+/// `CS_ApplyCombinedDeferred` composites volumetric fog and sun shafts onto the scene.
+pub(crate) fn is_vol_march(hash: &str) -> bool {
+    matches!(hash, "6697dff15287e544" | "e71c92f2a86c8760")
+}
+
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -66,6 +73,11 @@ pub(crate) const AIR_VOLUME_UAV: (usize, u64) = (1, 32);
 /// Root parameter and dword offset of `CS_SpatialFilterAlpha`'s 3D UAV
 /// (`tab1` entry 3 = byte 96).
 pub(crate) const ALPHA_VOLUME_UAV: (usize, u64) = (1, 24);
+
+/// Root parameter and dword offsets of `volumetric_froxel_march`'s 2D inscatter UAVs
+/// (`tab1` entry 10 = byte 320, entry 12 = byte 384).
+pub(crate) const VOL_MARCH_A_UAV: (usize, u64) = (1, 80);
+pub(crate) const VOL_MARCH_B_UAV: (usize, u64) = (1, 96);
 
 fn cached_stencil() -> &'static Mutex<Option<View>> {
     static STENCIL: OnceLock<Mutex<Option<View>>> = OnceLock::new();
@@ -89,12 +101,22 @@ pub(crate) fn on() -> bool {
     !larp_shader::emit::host_inline_rt()
 }
 
-/// Views bound from the title's already-active shader-visible descriptor heap (2D reflection).
+/// Views bound from the title's already-active shader-visible descriptor heap (2D reflection / 2D volumetric).
 pub(crate) struct Views {
     pub(crate) stencil: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) reflect: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) uav_size: [u32; 2],
     pub(crate) stencil_size: [u32; 2],
+}
+
+/// Views bound for the 2D indoor volumetric fog / light-ray leak clamp.
+pub(crate) struct Vol2dViews {
+    pub(crate) stencil: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) inscatter: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) uav_size: [u32; 2],
+    pub(crate) stencil_size: [u32; 2],
+    pub(crate) has_alpha_channel: bool,
+    pub(crate) dxgi_format: i32,
 }
 
 /// Which 3D volumetric pass is being clamped.
@@ -117,105 +139,19 @@ pub(crate) struct VolumeViews {
     pub(crate) dxgi_format: i32,
 }
 
-const HLSL_REFLECT: &[u8] = br#"
-cbuffer Params : register(b0) { uint4 dims; };
-Texture2D<uint2>    stencil_tex : register(t0);
-RWTexture2D<float4> reflect_tex : register(u0);
+/// Single-threadgroup (`Dispatch(1, 1, 1)`) pre-pass computing the frame-constant
+/// scalar `g_cam_inside` via a 256-sample interior stencil check (bit `0x08`).
+/// Replaces running 256 scattered `stencil_tex.Load()` calls + 64 `InterlockedAdd`s
+/// inside every threadgroup of all 5 reflection/volumetric passes (~25M+ loads/frame).
+const HLSL_CAM_INSIDE: &[u8] = br#"
+cbuffer Params : register(b0) { uint4 stInfo; }; // (stW, stH, 0, 0)
+Texture2D<uint2>    stencil_tex    : register(t0);
+RWByteAddressBuffer cam_inside_out : register(u0);
 
-groupshared uint  g_inside_sum;
-groupshared float g_cam_inside;
+groupshared uint g_inside_sum;
 
 [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
-    if (gidx == 0u) {
-        g_inside_sum = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    // Parallel 8x8 x 2x2 = 256-sample full-screen interior stencil check (bit 0x08).
-    // Eliminates camera-tilt flicker on glass-roofed malls/atriums while staying 0.0 outdoors.
-    if (gidx < 64u) {
-        uint gx = gidx & 7u;
-        uint gy = gidx >> 3u;
-        uint c = 0u;
-        [unroll]
-        for (uint sy = 0u; sy < 2u; ++sy) {
-            [unroll]
-            for (uint sx = 0u; sx < 2u; ++sx) {
-                uint2 p = uint2(
-                    ((gx * 4u + sx * 2u + 1u) * dims.z) / 32u,
-                    ((gy * 4u + sy * 2u + 1u) * dims.w) / 32u
-                );
-                if ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u) {
-                    c += 1u;
-                }
-            }
-        }
-        if (c != 0u) {
-            InterlockedAdd(g_inside_sum, c);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (gidx == 0u) {
-        g_cam_inside = smoothstep(0.18f, 0.55f, (float)g_inside_sum * (1.0f / 256.0f));
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (id.x >= dims.x || id.y >= dims.y) return;
-    uint2 st = uint2((id.x * dims.z) / max(dims.x, 1u), (id.y * dims.w) / max(dims.y, 1u));
-    uint flags = stencil_tex.Load(int3(st, 0)).g;
-    float4 c = reflect_tex[id.xy];
-    float3 rgb = (any(isnan(c.rgb)) || any(isinf(c.rgb))) ? 0.0f : max(c.rgb, 0.0f);
-    if ((flags & 8u) != 0u) {
-        // Indoors: suppress midday sky-miss glare on floors, nightstands, mirrors, glass.
-        // Outdoors looking into storefront windows: keep natural glossy sky reflection on glass.
-        float3 scale = lerp(float3(0.50f, 0.50f, 0.50f), float3(0.028f, 0.024f, 0.019f), g_cam_inside);
-        reflect_tex[id.xy] = float4(rgb * scale, c.a);
-    } else if (g_cam_inside > 0.50f) {
-        // Deep inside a closed interior (e.g. shops with glass display cases that don't stamp bit 0x08):
-        // attenuate sky-miss reflections and soft-cap extreme HDR blowups.
-        float deep_in = smoothstep(0.50f, 0.85f, g_cam_inside);
-        float3 scale = lerp(float3(1.0f, 1.0f, 1.0f), float3(0.06f, 0.055f, 0.048f), deep_in);
-        rgb *= scale;
-        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-        if (luma > 1.5f) {
-            float soft = (1.5f * luma) / (1.5f + luma);
-            rgb *= lerp(1.0f, soft / luma, deep_in);
-        }
-        reflect_tex[id.xy] = float4(rgb, c.a);
-    }
-}
-"#;
-
-const HLSL_VOLUME_F3: &[u8] = br#"
-cbuffer Params : register(b0) { uint4 vol; uint4 stInfo; }; // vol=(w,h,d,isAlpha), stInfo=(stW,stH,0,0)
-Texture2D<uint2>    stencil_tex : register(t0);
-RWTexture3D<float3> vol_tex     : register(u0);
-
-groupshared uint  g_inside_sum;
-groupshared float g_cam_inside;
-
-static const float3 LUMA_W = float3(0.2126f, 0.7152f, 0.0722f);
-
-float3 clamp_indoor_vol(float3 rgb, float g_in, float local_in, float far_t, uint is_alpha) {
-    if (any(isnan(rgb)) || any(isinf(rgb))) return 0.0f;
-    rgb = max(rgb, 0.0f);
-    float target = (is_alpha != 0u)
-        ? lerp(0.30f, 0.18f, local_in)
-        : lerp(lerp(0.18f, 0.30f, far_t), 0.14f, local_in);
-    rgb *= lerp(1.0f, target, g_in);
-    float cap = (is_alpha != 0u) ? 0.85f : 0.65f;
-    float luma = dot(rgb, LUMA_W);
-    if (luma > 1e-4f) {
-        float soft = (cap * luma) / (cap + luma);
-        rgb *= lerp(1.0f, soft / luma, g_in);
-    }
-    return rgb;
-}
-
-[numthreads(8, 8, 2)]
-void main(uint3 id : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+void main(uint gidx : SV_GroupIndex) {
     if (gidx == 0u) {
         g_inside_sum = 0u;
     }
@@ -245,10 +181,97 @@ void main(uint3 id : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
 
     if (gidx == 0u) {
-        g_cam_inside = smoothstep(0.18f, 0.55f, (float)g_inside_sum * (1.0f / 256.0f));
+        float cam_in = smoothstep(0.18f, 0.55f, (float)g_inside_sum * (1.0f / 256.0f));
+        cam_inside_out.Store(0u, asuint(cam_in));
     }
-    GroupMemoryBarrierWithGroupSync();
+}
+"#;
 
+const HLSL_REFLECT: &[u8] = br#"
+cbuffer Params : register(b0) { uint4 dims; };
+Texture2D<uint2>    stencil_tex    : register(t0);
+ByteAddressBuffer   cam_inside_buf : register(t1);
+RWTexture2D<float4> reflect_tex    : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= dims.x || id.y >= dims.y) return;
+    float g_cam_inside = asfloat(cam_inside_buf.Load(0u));
+    uint2 st = uint2((id.x * dims.z) / max(dims.x, 1u), (id.y * dims.w) / max(dims.y, 1u));
+    uint flags = stencil_tex.Load(int3(st, 0)).g;
+    float4 c = reflect_tex[id.xy];
+    float3 rgb = (any(isnan(c.rgb)) || any(isinf(c.rgb))) ? 0.0f : max(c.rgb, 0.0f);
+    if ((flags & 8u) != 0u) {
+        // Indoors: suppress midday sky-miss glare on floors, nightstands, mirrors, glass.
+        // Outdoors looking into storefront doorways: keep natural glossy reflection on glass
+        // while soft-capping raw 10.0-30.0 sky-miss HDR so open glass doors never glow white.
+        float3 scale = lerp(float3(0.50f, 0.50f, 0.50f), float3(0.028f, 0.024f, 0.019f), g_cam_inside);
+        rgb *= scale;
+        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        if (luma > 0.45f) {
+            float ex = luma - 0.45f;
+            float soft = 0.45f + (ex * 0.45f) / (ex + 0.90f);
+            rgb *= (soft / luma);
+        }
+        reflect_tex[id.xy] = float4(rgb, c.a);
+    } else if (g_cam_inside > 0.50f) {
+        // Deep inside a closed interior (e.g. shops with glass display cases that don't stamp bit 0x08):
+        // attenuate sky-miss reflections and soft-cap extreme HDR blowups.
+        float deep_in = smoothstep(0.50f, 0.85f, g_cam_inside);
+        float3 scale = lerp(float3(1.0f, 1.0f, 1.0f), float3(0.06f, 0.055f, 0.048f), deep_in);
+        rgb *= scale;
+        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        if (luma > 1.5f) {
+            float soft = (1.5f * luma) / (1.5f + luma);
+            rgb *= lerp(1.0f, soft / luma, deep_in);
+        }
+        reflect_tex[id.xy] = float4(rgb, c.a);
+    } else {
+        // Outdoors on No-RT: `CS_RayMiss` writes unoccluded midday sky/sun radiance into
+        // `reflect_tex`. Under shaded street / parking-lot auto-exposure, high grazing Fresnel
+        // on car side windows and sunroofs clips raw 5.0-30.0 sky-miss to solid white/cream.
+        // Apply a smooth HDR knee above 0.45 so reflections keep natural gloss and color
+        // without blowing out to solid white.
+        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        if (luma > 0.45f) {
+            float ex = luma - 0.45f;
+            float soft = 0.45f + (ex * 0.45f) / (ex + 0.90f);
+            reflect_tex[id.xy] = float4(rgb * (soft / luma), c.a);
+        }
+    }
+}
+"#;
+
+const HLSL_VOLUME_F3: &[u8] = br#"
+cbuffer Params : register(b0) { uint4 vol; uint4 stInfo; }; // vol=(w,h,d,isAlpha), stInfo=(stW,stH,0,0)
+Texture2D<uint2>    stencil_tex    : register(t0);
+ByteAddressBuffer   cam_inside_buf : register(t1);
+RWTexture3D<float3> vol_tex        : register(u0);
+
+static const float3 LUMA_W = float3(0.2126f, 0.7152f, 0.0722f);
+
+float3 clamp_indoor_vol(float3 rgb, float g_in, float local_in, float far_t, uint is_alpha) {
+    if (any(isnan(rgb)) || any(isinf(rgb))) return 0.0f;
+    rgb = max(rgb, 0.0f);
+    // Indoors, camera auto-exposure ramps 20x-100x above outdoors; keep unoccluded sky/sun
+    // froxels strongly suppressed on interior pixels so rooms never fill with milky fog,
+    // while leaving a gentle atmospheric falloff through open windows/doorways.
+    float target = (is_alpha != 0u)
+        ? lerp(0.22f, 0.10f, local_in)
+        : lerp(lerp(0.06f, 0.14f, far_t), 0.025f, local_in);
+    rgb *= lerp(1.0f, target, g_in);
+    float cap = (is_alpha != 0u) ? 0.35f : 0.14f;
+    float luma = dot(rgb, LUMA_W);
+    if (luma > 1e-4f) {
+        float soft = (cap * luma) / (cap + luma);
+        rgb *= lerp(1.0f, soft / luma, g_in);
+    }
+    return rgb;
+}
+
+[numthreads(8, 8, 2)]
+void main(uint3 id : SV_DispatchThreadID) {
+    float g_cam_inside = asfloat(cam_inside_buf.Load(0u));
     if (g_cam_inside <= 0.001f) return;
     if (id.x >= vol.x || id.y >= vol.y || id.z >= vol.z) return;
 
@@ -269,22 +292,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
 
 const HLSL_VOLUME_F4: &[u8] = br#"
 cbuffer Params : register(b0) { uint4 vol; uint4 stInfo; }; // vol=(w,h,d,isAlpha), stInfo=(stW,stH,0,0)
-Texture2D<uint2>    stencil_tex : register(t0);
-RWTexture3D<float4> vol_tex     : register(u0);
-
-groupshared uint  g_inside_sum;
-groupshared float g_cam_inside;
+Texture2D<uint2>    stencil_tex    : register(t0);
+ByteAddressBuffer   cam_inside_buf : register(t1);
+RWTexture3D<float4> vol_tex        : register(u0);
 
 static const float3 LUMA_W = float3(0.2126f, 0.7152f, 0.0722f);
 
 float3 clamp_indoor_vol(float3 rgb, float g_in, float local_in, float far_t, uint is_alpha) {
     if (any(isnan(rgb)) || any(isinf(rgb))) return 0.0f;
     rgb = max(rgb, 0.0f);
+    // Indoors, camera auto-exposure ramps 20x-100x above outdoors; keep unoccluded sky/sun
+    // froxels strongly suppressed on interior pixels so rooms never fill with milky fog,
+    // while leaving a gentle atmospheric falloff through open windows/doorways.
     float target = (is_alpha != 0u)
-        ? lerp(0.30f, 0.18f, local_in)
-        : lerp(lerp(0.18f, 0.30f, far_t), 0.14f, local_in);
+        ? lerp(0.22f, 0.10f, local_in)
+        : lerp(lerp(0.06f, 0.14f, far_t), 0.025f, local_in);
     rgb *= lerp(1.0f, target, g_in);
-    float cap = (is_alpha != 0u) ? 0.85f : 0.65f;
+    float cap = (is_alpha != 0u) ? 0.35f : 0.14f;
     float luma = dot(rgb, LUMA_W);
     if (luma > 1e-4f) {
         float soft = (cap * luma) / (cap + luma);
@@ -294,40 +318,8 @@ float3 clamp_indoor_vol(float3 rgb, float g_in, float local_in, float far_t, uin
 }
 
 [numthreads(8, 8, 2)]
-void main(uint3 id : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
-    if (gidx == 0u) {
-        g_inside_sum = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (gidx < 64u) {
-        uint gx = gidx & 7u;
-        uint gy = gidx >> 3u;
-        uint c = 0u;
-        [unroll]
-        for (uint sy = 0u; sy < 2u; ++sy) {
-            [unroll]
-            for (uint sx = 0u; sx < 2u; ++sx) {
-                uint2 p = uint2(
-                    ((gx * 4u + sx * 2u + 1u) * stInfo.x) / 32u,
-                    ((gy * 4u + sy * 2u + 1u) * stInfo.y) / 32u
-                );
-                if ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u) {
-                    c += 1u;
-                }
-            }
-        }
-        if (c != 0u) {
-            InterlockedAdd(g_inside_sum, c);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (gidx == 0u) {
-        g_cam_inside = smoothstep(0.18f, 0.55f, (float)g_inside_sum * (1.0f / 256.0f));
-    }
-    GroupMemoryBarrierWithGroupSync();
-
+void main(uint3 id : SV_DispatchThreadID) {
+    float g_cam_inside = asfloat(cam_inside_buf.Load(0u));
     if (g_cam_inside <= 0.001f) return;
     if (id.x >= vol.x || id.y >= vol.y || id.z >= vol.z) return;
 
@@ -383,8 +375,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float max2 = 0.0f;
     [unroll]
     for (int i = 0; i < 8; ++i) {
-        uint nx = (uint)clamp(x + OFF[i].x, 0, 7);
-        uint ny = (uint)clamp(y + OFF[i].y, 0, 7);
+        int rnx = x + OFF[i].x;
+        int rny = y + OFF[i].y;
+        uint nx = (uint)((rnx < 0 || rnx > 7) ? (x - OFF[i].x) : rnx);
+        uint ny = (uint)((rny < 0 || rny > 7) ? (y - OFF[i].y) : rny);
         float nl = dot(tile[ny][nx], LUMA_W);
         sum += nl;
         if (nl > max1) {
@@ -443,8 +437,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float max2 = 0.0f;
     [unroll]
     for (int i = 0; i < 8; ++i) {
-        uint nx = (uint)clamp(x + OFF[i].x, 0, 7);
-        uint ny = (uint)clamp(y + OFF[i].y, 0, 7);
+        int rnx = x + OFF[i].x;
+        int rny = y + OFF[i].y;
+        uint nx = (uint)((rnx < 0 || rnx > 7) ? (x - OFF[i].x) : rnx);
+        uint ny = (uint)((rny < 0 || rny > 7) ? (y - OFF[i].y) : rny);
         float nl = dot(tile[ny][nx], LUMA_W);
         sum += nl;
         if (nl > max1) {
@@ -466,9 +462,102 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
 }
 "#;
 
+const HLSL_VOL_2D_F3: &[u8] = br#"
+cbuffer Params : register(b0) { uint4 dims; }; // uavW, uavH, stW, stH
+Texture2D<uint2>    stencil_tex    : register(t0);
+ByteAddressBuffer   cam_inside_buf : register(t1);
+RWTexture2D<float3> vol_tex        : register(u0);
+
+static const float3 LUMA_W = float3(0.2126f, 0.7152f, 0.0722f);
+
+float3 clamp_indoor_shaft(float3 rgb, float g_in, float local_in) {
+    if (any(isnan(rgb)) || any(isinf(rgb))) return 0.0f;
+    rgb = max(rgb, 0.0f);
+    // Suppress outdoor sun light-rays & fog leaking through walls/roofs on interior pixels
+    // when camera is indoors; strictly no-op outdoors (g_cam_inside == 0).
+    float target = lerp(0.18f, 0.03f, local_in);
+    rgb *= lerp(1.0f, target, g_in);
+    float cap = lerp(0.32f, 0.08f, local_in);
+    float luma = dot(rgb, LUMA_W);
+    if (luma > 1e-4f) {
+        float soft = (cap * luma) / (cap + luma);
+        rgb *= lerp(1.0f, soft / luma, g_in);
+    }
+    return rgb;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    float g_cam_inside = asfloat(cam_inside_buf.Load(0u));
+    if (g_cam_inside <= 0.001f) return;
+    if (id.x >= dims.x || id.y >= dims.y) return;
+
+    uint2 stMax = max(dims.zw, uint2(1u, 1u)) - 1u;
+    float2 uv = (float2(id.xy) + 0.5f) / max(float2(dims.xy), 1.0f);
+    uint2 stC = min(uint2(uv * float2(dims.zw)), stMax);
+    uint2 stO = max(dims.zw / max(dims.xy * 2u, 1u), uint2(1u, 1u));
+    float local_in = 0.0f;
+    local_in += ((stencil_tex.Load(int3(stC, 0)).g & 8u) != 0u) ? 0.25f : 0.0f;
+    local_in += ((stencil_tex.Load(int3(min(stC + uint2(stO.x, 0u), stMax), 0)).g & 8u) != 0u) ? 0.25f : 0.0f;
+    local_in += ((stencil_tex.Load(int3(min(stC + uint2(0u, stO.y), stMax), 0)).g & 8u) != 0u) ? 0.25f : 0.0f;
+    local_in += ((stencil_tex.Load(int3(min(stC + stO, stMax), 0)).g & 8u) != 0u) ? 0.25f : 0.0f;
+
+    vol_tex[id.xy] = clamp_indoor_shaft(vol_tex[id.xy], g_cam_inside, local_in);
+}
+"#;
+
+const HLSL_VOL_2D_F4: &[u8] = br#"
+cbuffer Params : register(b0) { uint4 dims; }; // uavW, uavH, stW, stH
+Texture2D<uint2>    stencil_tex    : register(t0);
+ByteAddressBuffer   cam_inside_buf : register(t1);
+RWTexture2D<float4> vol_tex        : register(u0);
+
+static const float3 LUMA_W = float3(0.2126f, 0.7152f, 0.0722f);
+
+float3 clamp_indoor_shaft(float3 rgb, float g_in, float local_in) {
+    if (any(isnan(rgb)) || any(isinf(rgb))) return 0.0f;
+    rgb = max(rgb, 0.0f);
+    float target = lerp(0.18f, 0.03f, local_in);
+    rgb *= lerp(1.0f, target, g_in);
+    float cap = lerp(0.32f, 0.08f, local_in);
+    float luma = dot(rgb, LUMA_W);
+    if (luma > 1e-4f) {
+        float soft = (cap * luma) / (cap + luma);
+        rgb *= lerp(1.0f, soft / luma, g_in);
+    }
+    return rgb;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    float g_cam_inside = asfloat(cam_inside_buf.Load(0u));
+    if (g_cam_inside <= 0.001f) return;
+    if (id.x >= dims.x || id.y >= dims.y) return;
+
+    uint2 stMax = max(dims.zw, uint2(1u, 1u)) - 1u;
+    float2 uv = (float2(id.xy) + 0.5f) / max(float2(dims.xy), 1.0f);
+    uint2 stC = min(uint2(uv * float2(dims.zw)), stMax);
+    uint2 stO = max(dims.zw / max(dims.xy * 2u, 1u), uint2(1u, 1u));
+    float local_in = 0.0f;
+    local_in += ((stencil_tex.Load(int3(stC, 0)).g & 8u) != 0u) ? 0.25f : 0.0f;
+    local_in += ((stencil_tex.Load(int3(min(stC + uint2(stO.x, 0u), stMax), 0)).g & 8u) != 0u) ? 0.25f : 0.0f;
+    local_in += ((stencil_tex.Load(int3(min(stC + uint2(0u, stO.y), stMax), 0)).g & 8u) != 0u) ? 0.25f : 0.0f;
+    local_in += ((stencil_tex.Load(int3(min(stC + stO, stMax), 0)).g & 8u) != 0u) ? 0.25f : 0.0f;
+
+    float4 c = vol_tex[id.xy];
+    vol_tex[id.xy] = float4(clamp_indoor_shaft(c.rgb, g_cam_inside, local_in), c.a);
+}
+"#;
+
 struct Pass {
+    root_cam_inside: ID3D12RootSignature,
+    pso_cam_inside: ID3D12PipelineState,
+    cam_inside_buf: ID3D12Resource,
+    cam_inside_va: u64,
     root_reflect: ID3D12RootSignature,
     pso_reflect: ID3D12PipelineState,
+    pso_vol_2d_f3: ID3D12PipelineState,
+    pso_vol_2d_f4: ID3D12PipelineState,
     root_volume: ID3D12RootSignature,
     pso_volume_f3: ID3D12PipelineState,
     pso_volume_f4: ID3D12PipelineState,
@@ -559,6 +648,13 @@ fn make_root(device: &ID3D12Device, num_32bit_consts: u32) -> Option<ID3D12RootS
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
     ];
     let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
@@ -639,6 +735,13 @@ fn make_firefly_root(device: &ID3D12Device) -> Option<ID3D12RootSignature> {
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
     ];
     let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
@@ -668,21 +771,121 @@ fn make_firefly_root(device: &ID3D12Device) -> Option<ID3D12RootSignature> {
     .ok()
 }
 
+fn make_cam_inside_root(device: &ID3D12Device) -> Option<ID3D12RootSignature> {
+    let srv_range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &srv_range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    let mut rs_blob = None;
+    let mut rs_err = None;
+    // SAFETY: valid root signature description.
+    if let Err(e) = unsafe {
+        D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, Some(&mut rs_err))
+    } {
+        tracing::warn!(%e, "no_rt_reflect: cam_inside root signature serialization failed");
+        return None;
+    }
+    let rs_blob = rs_blob?;
+    // SAFETY: serialized root signature blob.
+    unsafe {
+        device.CreateRootSignature(
+            0,
+            std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast(), rs_blob.GetBufferSize()),
+        )
+    }
+    .inspect_err(|e| tracing::warn!(%e, "no_rt_reflect: CreateRootSignature(cam_inside) failed"))
+    .ok()
+}
+
 fn compile() -> Option<Pass> {
     let device = &host()?.device;
+    let b_cam = compile_cs(HLSL_CAM_INSIDE, "cam_inside")?;
     let b_ref = compile_cs(HLSL_REFLECT, "reflect")?;
+    let b_v2d3 = compile_cs(HLSL_VOL_2D_F3, "vol_2d_f3")?;
+    let b_v2d4 = compile_cs(HLSL_VOL_2D_F4, "vol_2d_f4")?;
     let b_f3 = compile_cs(HLSL_VOLUME_F3, "volume_f3")?;
     let b_f4 = compile_cs(HLSL_VOLUME_F4, "volume_f4")?;
     let b_ff3 = compile_cs(HLSL_FIREFLY_F3, "firefly_f3")?;
     let b_ff4 = compile_cs(HLSL_FIREFLY_F4, "firefly_f4")?;
+    let root_cam_inside = make_cam_inside_root(device)?;
     let root_reflect = make_root(device, 4)?;
     let root_volume = make_root(device, 8)?;
     let root_firefly = make_firefly_root(device)?;
+    let pso_cam_inside = make_pso(device, &root_cam_inside, &b_cam, "cam_inside")?;
     let pso_reflect = make_pso(device, &root_reflect, &b_ref, "reflect")?;
+    let pso_vol_2d_f3 = make_pso(device, &root_reflect, &b_v2d3, "vol_2d_f3")?;
+    let pso_vol_2d_f4 = make_pso(device, &root_reflect, &b_v2d4, "vol_2d_f4")?;
     let pso_volume_f3 = make_pso(device, &root_volume, &b_f3, "volume_f3")?;
     let pso_volume_f4 = make_pso(device, &root_volume, &b_f4, "volume_f4")?;
     let pso_firefly_f3 = make_pso(device, &root_firefly, &b_ff3, "firefly_f3")?;
     let pso_firefly_f4 = make_pso(device, &root_firefly, &b_ff4, "firefly_f4")?;
+    // 64 x 16-byte ring slots (1024 B) in DEFAULT VRAM for single-TG `g_cam_inside` pre-pass.
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 1024,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut cam_inside_buf: Option<ID3D12Resource> = None;
+    // SAFETY: plain DEFAULT UAV buffer creation.
+    if let Err(e) = unsafe {
+        device.CreateCommittedResource(
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &buf_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut cam_inside_buf,
+        )
+    } {
+        tracing::warn!(%e, "no_rt_reflect: CreateCommittedResource(cam_inside_buf) failed");
+        return None;
+    }
+    let cam_inside_buf = cam_inside_buf?;
+    // SAFETY: valid buffer resource.
+    let cam_inside_va = unsafe { cam_inside_buf.GetGPUVirtualAddress() };
     let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         NumDescriptors: 8,
@@ -695,8 +898,14 @@ fn compile() -> Option<Pass> {
         .ok()?;
     let firefly_step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     Some(Pass {
+        root_cam_inside,
+        pso_cam_inside,
+        cam_inside_buf,
+        cam_inside_va,
         root_reflect,
         pso_reflect,
+        pso_vol_2d_f3,
+        pso_vol_2d_f4,
         root_volume,
         pso_volume_f3,
         pso_volume_f4,
@@ -706,6 +915,46 @@ fn compile() -> Option<Pass> {
         firefly_heap,
         firefly_step,
     })
+}
+
+/// Runs the single-threadgroup (`Dispatch(1, 1, 1)`) `g_cam_inside` pre-pass into
+/// a dedicated 16-byte ring slot and emits a scoped `D3D12_BUFFER_BARRIER` (UAV->SRV).
+fn compute_cam_inside(
+    list: &HostList,
+    p: &Pass,
+    stencil: D3D12_GPU_DESCRIPTOR_HANDLE,
+    stencil_size: [u32; 2],
+) -> u64 {
+    static CAM_RING: AtomicU32 = AtomicU32::new(0);
+    let slot = CAM_RING.fetch_add(1, Ordering::Relaxed) & 63;
+    let va = p.cam_inside_va + u64::from(slot) * 16;
+    let st_info = [stencil_size[0], stencil_size[1], 0u32, 0u32];
+    let barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        // SAFETY: `p.cam_inside_buf` lives in `'static Pass`.
+        pResource: unsafe { std::mem::transmute_copy(&p.cam_inside_buf) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+    };
+    // SAFETY: open command list; title's shader-visible descriptor heap is already bound.
+    unsafe {
+        list.list.SetComputeRootSignature(&p.root_cam_inside);
+        list.list.SetPipelineState(&p.pso_cam_inside);
+        list.list.SetComputeRoot32BitConstants(0, 4, st_info.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, stencil);
+        list.list.SetComputeRootUnorderedAccessView(2, va);
+        list.list.Dispatch(1, 1, 1);
+        list.list7.Barrier(&[group]);
+    }
+    va
 }
 
 fn pass() -> Option<&'static Pass> {
@@ -735,6 +984,7 @@ pub(crate) fn apply(list: &HostList, views: &Views) -> bool {
     let gy = views.uav_size[1].div_ceil(8);
 
     crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
+    let cam_va = compute_cam_inside(list, p, views.stencil, views.stencil_size);
     // SAFETY: open command list; title's shader-visible descriptor heap is already bound.
     unsafe {
         list.list.SetComputeRootSignature(&p.root_reflect);
@@ -742,6 +992,7 @@ pub(crate) fn apply(list: &HostList, views: &Views) -> bool {
         list.list.SetComputeRoot32BitConstants(0, 4, dims.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, views.stencil);
         list.list.SetComputeRootDescriptorTable(2, views.reflect);
+        list.list.SetComputeRootShaderResourceView(3, cam_va);
         list.list.Dispatch(gx, gy, 1);
     }
     crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
@@ -805,6 +1056,7 @@ pub(crate) fn apply_volume(list: &HostList, views: &VolumeViews) -> bool {
     let pso = if views.has_alpha_channel { &p.pso_volume_f4 } else { &p.pso_volume_f3 };
 
     crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
+    let cam_va = compute_cam_inside(list, p, views.stencil, views.stencil_size);
     // SAFETY: open command list; title's shader-visible descriptor heap is already bound.
     unsafe {
         list.list.SetComputeRootSignature(&p.root_volume);
@@ -812,7 +1064,52 @@ pub(crate) fn apply_volume(list: &HostList, views: &VolumeViews) -> bool {
         list.list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, views.stencil);
         list.list.SetComputeRootDescriptorTable(2, views.volume);
+        list.list.SetComputeRootShaderResourceView(3, cam_va);
         list.list.Dispatch(gx, gy, gz);
+    }
+    crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
+    true
+}
+
+/// Attenuates 2D half-res volumetric fog and leaked sun light shafts (`volumetric_froxel_march`)
+/// strictly when the camera is inside an interior (`g_cam_inside > 0`). Strictly no-op outdoors.
+pub(crate) fn apply_vol_2d(list: &HostList, views: &Vol2dViews) -> bool {
+    if !on()
+        || views.uav_size[0] == 0
+        || views.uav_size[1] == 0
+        || views.stencil_size[0] == 0
+        || views.stencil_size[1] == 0
+    {
+        return false;
+    }
+    let Some(p) = pass() else { return false };
+
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            uav_size = ?views.uav_size,
+            stencil_size = ?views.stencil_size,
+            dxgi_format = views.dxgi_format,
+            "no_rt_reflect: indoor 2D volumetric fog & light-ray leak clamp active"
+        );
+    }
+
+    let dims = [views.uav_size[0], views.uav_size[1], views.stencil_size[0], views.stencil_size[1]];
+    let gx = views.uav_size[0].div_ceil(8);
+    let gy = views.uav_size[1].div_ceil(8);
+    let pso = if views.has_alpha_channel { &p.pso_vol_2d_f4 } else { &p.pso_vol_2d_f3 };
+
+    crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
+    let cam_va = compute_cam_inside(list, p, views.stencil, views.stencil_size);
+    // SAFETY: open command list; title's shader-visible descriptor heap is already bound.
+    unsafe {
+        list.list.SetComputeRootSignature(&p.root_reflect);
+        list.list.SetPipelineState(pso);
+        list.list.SetComputeRoot32BitConstants(0, 4, dims.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, views.stencil);
+        list.list.SetComputeRootDescriptorTable(2, views.inscatter);
+        list.list.SetComputeRootShaderResourceView(3, cam_va);
+        list.list.Dispatch(gx, gy, 1);
     }
     crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
     true
@@ -863,9 +1160,32 @@ pub(crate) fn suppress_hdr_fireflies(list: &HostList, output: &ID3D12Resource) {
     let dims = [w, h_px, 0u32, 0u32];
     let pso = if is_f4 { &p.pso_firefly_f4 } else { &p.pso_firefly_f3 };
 
-    crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
+    // Scoped Enhanced Texture Barrier on `output` (UAV -> UAV) avoids flushing
+    // the entire compute L2 and bumping `indirect_epoch` twice per frame.
+    let uav_barrier = D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        // SAFETY: `output` is live for the duration of this command list.
+        pResource: unsafe { std::mem::transmute_copy(output) },
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    };
+    let uav_group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &uav_barrier },
+    };
+
     // SAFETY: open command list; `output` is in UNORDERED_ACCESS right after FSR dispatch.
     unsafe {
+        list.list7.Barrier(&[uav_group]);
         h.device.CreateUnorderedAccessView(output, None, Some(&uav_desc), cpu);
         list.list.SetDescriptorHeaps(&[Some(p.firefly_heap.clone())]);
         list.list.SetComputeRootSignature(&p.root_firefly);
@@ -873,8 +1193,8 @@ pub(crate) fn suppress_hdr_fireflies(list: &HostList, output: &ID3D12Resource) {
         list.list.SetComputeRoot32BitConstants(0, 4, dims.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, gpu);
         list.list.Dispatch(w.div_ceil(8), h_px.div_ceil(8), 1);
+        list.list7.Barrier(&[uav_group]);
     }
-    crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
 
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
@@ -900,6 +1220,9 @@ mod tests {
         assert!(!is_air_volume(b"CS_SpatialFilterAlpha"));
         assert!(is_alpha_volume(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."));
         assert!(!is_alpha_volume(b"CS_AccumulateLocalLightInscatteringVolume"));
+        assert!(is_vol_march("6697dff15287e544"));
+        assert!(is_vol_march("e71c92f2a86c8760"));
+        assert!(!is_vol_march("34fb51b8a0312e82"));
     }
 
     #[test]
@@ -910,11 +1233,17 @@ mod tests {
         // Air volume: tab1 entry 4 = 128 bytes = 32 dwords; Alpha volume: tab1 entry 3 = 96 bytes = 24 dwords.
         assert_eq!(AIR_VOLUME_UAV, (1, 128 / 4));
         assert_eq!(ALPHA_VOLUME_UAV, (1, 96 / 4));
+        // 2D volumetric march: tab1 entry 10 = 320 bytes = 80 dwords; entry 12 = 384 bytes = 96 dwords.
+        assert_eq!(VOL_MARCH_A_UAV, (1, 320 / 4));
+        assert_eq!(VOL_MARCH_B_UAV, (1, 384 / 4));
     }
 
     #[test]
-    fn all_five_no_rt_hlsl_shaders_compile() {
+    fn all_eight_no_rt_hlsl_shaders_compile() {
+        assert!(compile_cs(HLSL_CAM_INSIDE, "cam_inside").is_some());
         assert!(compile_cs(HLSL_REFLECT, "reflect").is_some());
+        assert!(compile_cs(HLSL_VOL_2D_F3, "vol_2d_f3").is_some());
+        assert!(compile_cs(HLSL_VOL_2D_F4, "vol_2d_f4").is_some());
         assert!(compile_cs(HLSL_VOLUME_F3, "volume_f3").is_some());
         assert!(compile_cs(HLSL_VOLUME_F4, "volume_f4").is_some());
         assert!(compile_cs(HLSL_FIREFLY_F3, "firefly_f3").is_some());

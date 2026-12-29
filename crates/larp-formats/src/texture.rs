@@ -856,13 +856,21 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if self.desc.swizzle == Swizzle::LINEAR {
+            let tiled_row_bytes = m.pitch as usize * n;
+            let contiguous = row_pitch == bytes && tiled_row_bytes == bytes;
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
-                for y in 0..m.height {
-                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                    let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
-                    copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
+                if contiguous && m.height > 1 {
+                    let linear_slice = z as usize * depth_pitch;
+                    let total = m.height as usize * bytes;
+                    copy_run::<DETILE>(src, dst, base as usize, linear_slice, total);
+                } else {
+                    for y in 0..m.height {
+                        let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                        let tiled_row = (base + u64::from(y) * tiled_row_bytes as u64) as usize;
+                        copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
+                    }
                 }
             }
             return Ok(());

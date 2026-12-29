@@ -358,6 +358,18 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Precise FSR frame pacing',
     description: 'Use a shorter final wait to space FSR generated frames more evenly. May use more CPU time.',
   },
+  colourFilter: {
+    label: 'Natural-Light Colour Filter',
+    description: 'Balances flat daylight and adds natural contrast and vibrance strictly on the 3D world plane before HUD (SDR & HDR10).',
+  },
+  mipBiasAuto: {
+    label: 'Auto-Soft Texture Mip Bias',
+    description: 'Applies automatic negative mip bias when upscaling so roads and world textures stay sharp at virtually zero FPS cost.',
+  },
+  nvPsoLean: {
+    label: 'NVIDIA Lean PSO Preload',
+    description: 'Bounds startup PSO preload to 6,000 drawn pipelines and defers no-depth PSOs to cut ~300 MB of driver VRAM on 6 GB NVIDIA GPUs.',
+  },
   nvExactQuads: {
     label: 'Selective shader preload (NVIDIA)',
     description: 'Only preload fade variants used in past sessions. This may speed up startup, but new effects may briefly stutter. Has no effect when compiling on demand.',

@@ -127,36 +127,33 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 pub(crate) fn trim_idle() {
     let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
     let caps = idle_caps(over_target);
-    let dropped: Vec<(Arc<Pooled>, crate::idlefree::Stamp)> = {
-        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut excess = Vec::new();
-        for (kind, cap) in caps.into_iter().enumerate() {
-            let list = &mut free[kind];
-            if list.len() > cap {
-                excess.extend(list.drain(cap..));
-            }
+    let mut excess = Vec::new();
+    for (kind, cap) in caps.into_iter().enumerate() {
+        let mut list = FREE[kind].lock().unwrap_or_else(|e| e.into_inner());
+        if list.len() > cap {
+            excess.extend(list.drain(cap..));
         }
-        excess
-    };
-    // Drop COM allocators outside the pool lock.
-    drop(dropped);
+    }
+    // Drop COM allocators outside the pool locks.
+    drop(excess);
 }
 
 fn idle_caps(over_target: bool) -> [usize; 3] {
     if over_target { [8, 4, 4] } else { [16, 8, 8] }
 }
 
-/// Allocators reset, with no list recorded from them, by kind, paired with
+/// Allocators reset, with no list recorded from them, sharded by kind so
+/// DIRECT/COPY/COMPUTE pools never contend on a single lock, paired with
 /// their return stamp for [`crate::idlefree`].
-static FREE: Mutex<[Vec<(Arc<Pooled>, crate::idlefree::Stamp)>; 3]> =
-    Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+static FREE: [Mutex<Vec<(Arc<Pooled>, crate::idlefree::Stamp)>>; 3] =
+    [Mutex::new(Vec::new()), Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// Removes reset allocators kept longest whose stamp satisfies `may_go` so
 /// the caller can drop COM objects outside the pool lock.
 pub(crate) fn take_idle(may_go: &dyn Fn(&crate::idlefree::Stamp) -> bool) -> (u64, Box<dyn Send>) {
     let mut out = Vec::new();
-    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-    for stack in free.iter_mut() {
+    for pool in &FREE {
+        let mut stack = pool.lock().unwrap_or_else(|e| e.into_inner());
         let n = stack.iter().take_while(|(_, s)| may_go(s)).count();
         out.extend(stack.drain(..n).map(|(p, _)| p));
     }
@@ -236,7 +233,7 @@ fn free(pooled: Arc<Pooled>) {
     } else {
         crate::idlefree::Stamp::default()
     };
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push((pooled, kept));
+    FREE[kind].lock().unwrap_or_else(|e| e.into_inner()).push((pooled, kept));
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -383,7 +380,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop().map(|(p, _)| p);
+    let kept = FREE[kind].lock().unwrap_or_else(|e| e.into_inner()).pop().map(|(p, _)| p);
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -467,7 +464,7 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let free: usize = FREE.iter().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",

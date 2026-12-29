@@ -407,14 +407,15 @@ fn launch_values(opt: &config::LaunchOptions) -> serde_json::Map<String, serde_j
         "dlssPreset": opt.dlss_preset, "dlssInt8": opt.dlss_int8,
         "useMfgUnlocker": opt.use_mfg_unlocker, "asyncCompute": opt.async_compute,
         "disableNativeMods": opt.disable_native_mods, "prepareMode": opt.prepare_mode,
-        "lazyPipelines": opt.lazy_pipelines, "nvExactQuads": opt.nv_exact_quads,
+        "lazyPipelines": opt.lazy_pipelines, "nvPsoLean": opt.nv_pso_lean, "nvExactQuads": opt.nv_exact_quads,
+        "colourFilter": opt.colour_filter,
         "stableTextures": opt.stable_textures,
         "adaptiveVram": opt.adaptive_vram,
         "driverCachePressure": opt.driver_cache_pressure,
         "fsrPrecisePacing": opt.fsr_precise_pacing, "gpuCrashDiagnostics": opt.gpu_crash_diagnostics,
         "gpuCrashAuto": opt.gpu_crash_auto,
         "vsync": opt.vsync, "allowTearing": opt.allow_tearing, "ultrawide": opt.ultrawide,
-        "mipBias": opt.mip_bias, "streamBudget": opt.stream_budget, "cardBudget": opt.card_budget,
+        "mipBias": opt.mip_bias, "mipBiasAuto": opt.mip_bias_auto, "streamBudget": opt.stream_budget, "cardBudget": opt.card_budget,
         "keptMipsMb": opt.kept_mips_mb, "subrenderWorkers": opt.subrender_workers,
     }) else {
         unreachable!("an object literal")

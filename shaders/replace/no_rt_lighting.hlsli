@@ -54,14 +54,16 @@ float3 no_rt_shade_interior_diffuse(
     float  nightT       = 1.0f - smoothstep(0.008f, 0.09f, envSkyLuma);
     float  stopsDarker  = log2(max(envSkyLuma * max(expCurY, 1e-4f), 1.0f));
     float  deepClubT    = smoothstep(3.4f, 6.0f, stopsDarker) * (1.0f - nightT);
-    // When standing outdoors in bright sun (low exposure -> stopsDarker <= 1.4) looking into
-    // an open doorway or storefront, lift indoor bounce smoothly so doorways show shaded
-    // interior depth instead of a pitch-black void; once indoors (stopsDarker >= 3.0), drop
-    // the fake uniform floor very low so windowless unlit rooms stay genuinely dark while
-    // Real Indoor SSGI supplies true directional light from windows, doors, and lamps.
-    float  outdoorViewT = (1.0f - smoothstep(1.4f, 3.0f, stopsDarker)) * (1.0f - nightT);
+    // When standing outdoors in daylight (low exposure -> stopsDarker <= 1.2) looking into
+    // an open doorway or storefront, lift indoor bounce smoothly so doorways show readable
+    // interior depth instead of a pitch-black void. Drop sharply by stopsDarker >= 2.2 (with
+    // a quadratic falloff) so the moment you step inside even a bright windowed shop or
+    // apartment, the uniform floor returns to `indoorDay` and real directional lights +
+    // Indoor SSGI handle all interior lighting naturally (never flat/evenly lit).
+    float  outdoorRaw   = (1.0f - smoothstep(1.2f, 2.2f, stopsDarker)) * (1.0f - nightT);
+    float  outdoorViewT = outdoorRaw * outdoorRaw;
     float  indoorDay    = lerp(0.00010f, 0.000025f, deepClubT);
-    float  dayScale     = lerp(indoorDay, 0.036f, outdoorViewT);
+    float  dayScale     = lerp(indoorDay, 0.40f, outdoorViewT);
     float  inScale      = lerp(dayScale, 0.0010f, nightT);
 
     // Strong overhead-to-underside bounce falloff (lit desk/shoulders vs deep undersides).
@@ -86,7 +88,7 @@ float3 no_rt_shade_interior_diffuse(
 
     // Soft display-space ceiling far below auto-exposure's max EV clamp so rooms with zero
     // light sources stay genuinely dark (direct lights + Real Indoor SSGI are untouched).
-    float  cMax     = lerp(lerp(0.00055f, 0.00014f, deepClubT), 0.14f, outdoorViewT);
+    float  cMax     = lerp(lerp(0.00055f, 0.00014f, deepClubT), 0.65f, outdoorViewT);
     float  dispLuma = dot(max(lit * expCurY, 0.0f), NO_RT_LUMA_W);
     if (dispLuma > 1e-5f)
     {

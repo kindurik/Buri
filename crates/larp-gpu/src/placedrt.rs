@@ -21,8 +21,16 @@ use std::time::Instant;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_TYPELESS,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_TYPELESS,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_TYPELESS,
 };
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::Interface;
@@ -36,21 +44,86 @@ pub(crate) fn enabled() -> bool {
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         tracing::info!(
             on,
-            "committed render targets (2D, one sample, R8G8B8A8_UNORM, _SRGB, B8G8R8A8_UNORM, \
-             R10G10B10A2_UNORM) placed in a heap of their own instead \
-             (LARP_COMMITTED_RT_PLACED_TEST, larpcity/larp#3285)"
+            formats = FORMATS.len(),
+            "committed render targets (2D, one sample, concrete UNORM/FLOAT formats) placed in a heap of \
+             their own instead (LARP_COMMITTED_RT_PLACED_TEST, larpcity/larp#3285)"
         );
         on
     })
 }
 
-/// The formats measured in larpcity/larp#3285.
-const FORMATS: [DXGI_FORMAT; 4] = [
+/// Concrete and typeless render-target formats eligible for placed-in-own-heap
+/// allocation (avoids NVIDIA's ~3x committed-RT VRAM inflation from larpcity/larp#3285;
+/// typeless formats are cleared in `Init::run` using a valid typed RTV format).
+const FORMATS: [DXGI_FORMAT; 27] = [
     DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R8G8B8A8_TYPELESS,
     DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_TYPELESS,
     DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS,
+    DXGI_FORMAT_R11G11B10_FLOAT,
+    DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R16G16_TYPELESS,
+    DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_TYPELESS,
+    DXGI_FORMAT_R32G32_FLOAT,
+    DXGI_FORMAT_R32G32_TYPELESS,
+    DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_TYPELESS,
+    DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R16_TYPELESS,
+    DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT_R8G8_TYPELESS,
+    DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R8_TYPELESS,
+    DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R16G16B16A16_UNORM,
 ];
+
+/// Concrete RTV format used by `Init::run` to zero-clear a newly placed RT.
+/// If `casts` is non-empty (castable format list passed to `CreatePlacedResource2`),
+/// prefer the first concrete RTV format in `casts` so the view always obeys the
+/// castable list; otherwise map typeless formats to their standard concrete RTV format.
+fn rtv_format(fmt: DXGI_FORMAT, casts: &[u32]) -> DXGI_FORMAT {
+    if let Some(&c) = casts.iter().find(|&&f| {
+        let df = DXGI_FORMAT(f as i32);
+        !matches!(
+            df,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS
+                | DXGI_FORMAT_B8G8R8A8_TYPELESS
+                | DXGI_FORMAT_R10G10B10A2_TYPELESS
+                | DXGI_FORMAT_R16G16B16A16_TYPELESS
+                | DXGI_FORMAT_R16G16_TYPELESS
+                | DXGI_FORMAT_R32G32B32A32_TYPELESS
+                | DXGI_FORMAT_R32G32_TYPELESS
+                | DXGI_FORMAT_R32_TYPELESS
+                | DXGI_FORMAT_R16_TYPELESS
+                | DXGI_FORMAT_R8G8_TYPELESS
+                | DXGI_FORMAT_R8_TYPELESS
+        )
+    }) {
+        return DXGI_FORMAT(c as i32);
+    }
+    match fmt {
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R8G8_TYPELESS => DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_R8_TYPELESS => DXGI_FORMAT_R8_UNORM,
+        other => other,
+    }
+}
 
 /// Whether a texture of host description `d` is placed ([`make`]) instead
 /// of committed: 2D, one sample, a render target, in one of [`FORMATS`].
@@ -118,7 +191,7 @@ pub(crate) fn make(
     let made = if ready(&host.device) {
         let castable = crate::poolheap::castable_info(host, plain, casts);
         place(device, plain, desc1, layout, clear, casts, castable)
-            .and_then(|p| init(&host.device, &p.texture, layout).map(|()| p))
+            .and_then(|p| init(&host.device, &p.texture, layout, casts).map(|()| p))
     } else {
         Err(("Init", E_FAIL.into()))
     };
@@ -363,6 +436,7 @@ impl Init {
         device: &ID3D12Device,
         texture: &ID3D12Resource,
         layout: u32,
+        casts: &[u32],
     ) -> windows::core::Result<()> {
         if self.broken {
             return Err(E_FAIL.into());
@@ -379,9 +453,10 @@ impl Init {
         let slot = |m: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: start + m as usize * step,
         };
+        let clear_fmt = rtv_format(d.Format, casts);
         for m in 0..mips {
             let view = D3D12_RENDER_TARGET_VIEW_DESC {
-                Format: d.Format,
+                Format: clear_fmt,
                 ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
                 Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
                     Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
@@ -477,14 +552,14 @@ fn ready(device: &ID3D12Device) -> bool {
 
 /// [`Init::run`] on the host's [`Init`] ([`ready`]), timed from asking for
 /// it.
-fn init(device: &ID3D12Device, texture: &ID3D12Resource, layout: u32) -> Result<(), Refused> {
+fn init(device: &ID3D12Device, texture: &ID3D12Resource, layout: u32, casts: &[u32]) -> Result<(), Refused> {
     let began = Instant::now();
     let mut g = INIT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Ok(init)) = g.as_mut() else {
         return Err(("Init", E_FAIL.into()));
     };
     let done = init
-        .run(device, texture, layout)
+        .run(device, texture, layout, casts)
         .map_err(|e| ("initialisation", e));
     drop(g);
     let us = began.elapsed().as_micros() as u64;
@@ -569,7 +644,7 @@ mod tests {
             assert!(!eligible(&d), "{format:?} 3D");
         }
         for format in [
-            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_TYPELESS,
             DXGI_FORMAT_R8G8B8A8_TYPELESS,
         ] {
             assert!(!eligible(&target(format, rt, 3840, 2160)), "{format:?}");
@@ -666,7 +741,7 @@ mod tests {
                 SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
             };
             let p = place(&device10, d, &desc1, layout, None, &[], None).expect("placed");
-            init.run(&device, &p.texture, layout).expect("initialised");
+            init.run(&device, &p.texture, layout, &[]).expect("initialised");
             p
         };
         let _first = make(&target(DXGI_FORMAT_R8G8B8A8_UNORM, rt, 64, 64));
@@ -792,5 +867,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rtv_format_maps_typeless_and_honors_casts() {
+        assert_eq!(rtv_format(DXGI_FORMAT_R8G8B8A8_TYPELESS, &[]), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(rtv_format(DXGI_FORMAT_R16G16B16A16_TYPELESS, &[]), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(rtv_format(DXGI_FORMAT_R10G10B10A2_TYPELESS, &[]), DXGI_FORMAT_R10G10B10A2_UNORM);
+        assert_eq!(rtv_format(DXGI_FORMAT_R32_TYPELESS, &[]), DXGI_FORMAT_R32_FLOAT);
+        // Castable list takes precedence over default concrete format.
+        let casts = [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB.0 as u32];
+        assert_eq!(rtv_format(DXGI_FORMAT_R8G8B8A8_TYPELESS, &casts), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
     }
 }

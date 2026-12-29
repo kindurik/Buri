@@ -184,7 +184,11 @@ impl Figures {
     /// (LarpCity PR #5691; tight margin adapted from skuza-oss/vodka #547.)
     pub(crate) fn target(&self) -> u64 {
         let margin = if self.budget < SHARE_UNDER {
-            (self.budget / 12).max(MARGIN_TIGHT)
+            // Upstream larp #5690 showed 384 MiB / 1/12th over-thins 6 GB cards
+            // (tripping level=2 thinning 300-450 MB under the OS budget). Keep a
+            // 1/24th (min 208 MiB) margin so 6 GB No-RT + XeFG retains ~210 MiB
+            // headroom without unnecessary texture mip drops.
+            (self.budget / 24).max(MARGIN_TIGHT)
         } else {
             (self.budget / 32).max(MARGIN_LEAST)
         };
@@ -245,7 +249,7 @@ const MARGIN_LEAST: u64 = 160 << 20;
 /// The least margin on a tight-budget card ([`Figures::target`]): a twelfth
 /// of the budget there is usually the wider term; this binds small budgets.
 /// (Adapted from skuza-oss/vodka #547.)
-const MARGIN_TIGHT: u64 = 384 << 20;
+const MARGIN_TIGHT: u64 = 208 << 20;
 /// The bounds of [`Figures::reserve`], and its tight-budget value.
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_LEAST_SIX_GIB: u64 = 64 << 20;
@@ -477,22 +481,15 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target but within budget asks for (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
+/// Level 3 still keeps band 3 (near/hero surfaces) at 0 drop while shedding an
+/// extra mip on distant bands 0-1 to curb PCIe spill when a <= 6 GiB card
+/// actually crosses its DXGI budget.
+const CARD_OVER_BUDGET_SIX_GIB: u32 = 3;
 
-/// The pressure floor of a card past its budget with no refusals, for the
-/// run. Since v0.7.2 (#1905) that alone may raise the level to
-/// [`MOST_PRESSURE`], which thins the nearest band too; v0.7.1 held it at
-/// [`CARD_OVER_MOST`] so near textures (faces, clothes, text - most of an
-/// interior's screen) keep their detail. On a tight-budget card (under
-/// [`SHARE_UNDER`]) the cap is the default here: a small card is past its
-/// budget most of the time, so the uncapped floor thins the nearest band
-/// for the whole session (#2766). `LARP_NEAR_THIN_OVER_BUDGET=1` asks for
-/// the uncapped floor, `=0` caps it anywhere; pool refusals still raise the
-/// level to [`MOST_PRESSURE`] either way.
-/// (Adapted from skuza-oss/vodka #2807.)
 fn over_budget_floor(budget: u64) -> u32 {
     static VALUE: std::sync::LazyLock<Option<String>> =
         std::sync::LazyLock::new(|| std::env::var("LARP_NEAR_THIN_OVER_BUDGET").ok());
-    let floor = over_budget_floor_for(VALUE.as_deref(), budget < SHARE_UNDER);
+    let floor = over_budget_floor_for_budget(VALUE.as_deref(), budget);
     if floor != MOST_PRESSURE {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -513,6 +510,15 @@ fn over_budget_floor_for(value: Option<&str>, tight: bool) -> u32 {
         Some("0" | "off" | "false" | "no") => CARD_OVER_MOST,
         _ if tight => CARD_OVER_MOST,
         _ => MOST_PRESSURE,
+    }
+}
+
+fn over_budget_floor_for_budget(value: Option<&str>, budget: u64) -> u32 {
+    match value.map(str::trim) {
+        Some("1" | "on" | "true" | "yes") => MOST_PRESSURE,
+        Some("0" | "off" | "false" | "no") => CARD_OVER_MOST,
+        _ if budget != 0 && budget <= SIX_GIB_BUDGET => CARD_OVER_BUDGET_SIX_GIB,
+        _ => over_budget_floor_for(value, budget < SHARE_UNDER),
     }
 }
 const RAISE_FRAMES: u32 = 8;
@@ -1216,7 +1222,7 @@ mod tests {
         // (LarpCity PR #5691: a thirty-second there; skuza-oss/vodka #547:
         // a twelfth, at least MARGIN_TIGHT, on a tight-budget card.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 12).max(MARGIN_TIGHT));
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 24).max(MARGIN_TIGHT));
         assert_eq!(f.reserve(), RESERVE_TIGHT);
         let big = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
         assert_eq!(big.target(), 16 * GIB - (16 * GIB / 32).max(MARGIN_LEAST));
@@ -1352,10 +1358,10 @@ mod tests {
     #[test]
     fn a_small_cards_target_keeps_the_tight_margin() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        // A 6 GB laptop's budget: 5226 MB, a twelfth under it on a tight card.
-        assert_eq!(f(5226 << 20).target(), (5226 << 20) - ((5226 << 20) / 12).max(MARGIN_TIGHT));
+        // A 6 GB laptop's budget: 5226 MB, a twenty-fourth under it on a tight card.
+        assert_eq!(f(5226 << 20).target(), (5226 << 20) - ((5226 << 20) / 24).max(MARGIN_TIGHT));
         // A small budget keeps the tight least margin.
-        assert_eq!(f(4096 << 20).target(), (4096 - 384) << 20);
+        assert_eq!(f(4096 << 20).target(), (4096 - 208) << 20);
         // A large one a thirty-second.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }
@@ -1438,6 +1444,12 @@ mod tests {
         assert_eq!(run(&mut p, over, LOWER_FRAMES * 4), [3, 2]);
         // Under the target again: back to the title's own choice.
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 8), [1, 0]);
+        // <= 6 GiB cards crossing DXGI budget use level 3 (far -2, mid -1, near 0).
+        let six = Figures { budget: 5000 << 20, system: 5000 << 20, used: 5050 << 20 };
+        assert_eq!(over_budget_floor_for_budget(None, six.budget), CARD_OVER_BUDGET_SIX_GIB);
+        assert_eq!(adaptive_drop(CARD_OVER_BUDGET_SIX_GIB, 3), 0);
+        assert_eq!(adaptive_drop(CARD_OVER_BUDGET_SIX_GIB, 2), 1);
+        assert_eq!(adaptive_drop(CARD_OVER_BUDGET_SIX_GIB, 1), 2);
     }
 
     #[test]

@@ -334,10 +334,11 @@ fn compaction_wanted_with(
         return false;
     }
     // Once DXGI VRAM usage has actually crossed Windows' budget (`over_budget()`),
-    // reclaim stranded slack down to COMPACT_OVER_BUDGET_MIN_FREE (80 MiB) instead
-    // of stalling at the 1/6 ratio (~180 MiB on ~1.1 GiB of pools) while spilling
-    // into PCIe shared RAM.
-    if card_over && free >= COMPACT_OVER_BUDGET_MIN_FREE && over_budget() {
+    // reclaim stranded slack down to `COMPACT_OVER_BUDGET_MIN_FREE` (144 MiB) on
+    // 16 MiB compact blocks (avoiding perpetual thrash on 4-pool tail slack) or
+    // 2 blocks on larger 64 MiB blocks.
+    let over_min = if block <= BLOCK_COMPACT { COMPACT_OVER_BUDGET_MIN_FREE } else { 2 * block };
+    if card_over && free >= over_min && over_budget() {
         return true;
     }
     // On <= 6 GiB cards (16 MiB blocks) while within DXGI budget, 32-112 MiB of
@@ -359,9 +360,11 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// Minimum stranded free bytes before compacting while within DXGI budget.
 const COMPACT_MIN_FREE: u64 = 128 << 20;
 /// Lower floor once DXGI usage has actually exceeded budget (`over_budget()`),
-/// keeping 5x16 MiB blocks of slack to prevent relocation thrash while breaking
-/// the ~178 MiB deadzone that stranded VRAM on 6 GiB cards.
-const COMPACT_OVER_BUDGET_MIN_FREE: u64 = 80 << 20;
+/// keeping 9x16 MiB blocks (144 MiB) of slack across the 4 size-segregated
+/// pools so normal tail-block slack never triggers perpetual compaction storms
+/// (`moved=8,324 / 1,157 MB`, `no_room=2,050`) while still breaking the 178+ MiB
+/// deadzone on 6 GiB cards.
+const COMPACT_OVER_BUDGET_MIN_FREE: u64 = 144 << 20;
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
@@ -479,17 +482,18 @@ mod tests {
         assert!(!wanted64(2 * B64, false));
         // With 16 MiB compact blocks on 6 GiB cards:
         // - within budget: COMPACT_MIN_FREE (128 MiB) + 1/6 ratio prevents churn.
-        // - past DXGI budget: COMPACT_OVER_BUDGET_MIN_FREE (80 MiB = 5 blocks)
-        //   breaks the 140-178 MiB deadzone while avoiding thrash below 80 MiB.
+        // - past DXGI budget: COMPACT_OVER_BUDGET_MIN_FREE (144 MiB = 9 blocks)
+        //   breaks the 178+ MiB deadzone while avoiding thrash on normal 4-pool tail slack.
         const B: u64 = BLOCK_COMPACT;
-        let wanted = |free, over_budget| compaction_wanted_with(40 * B, 40 * B - free, B, true, || over_budget);
+        let wanted = |free, over_budget| compaction_wanted_with(67 * B, 67 * B - free, B, true, || over_budget);
         assert!(!wanted(2 * B, true));
-        assert!(!wanted(4 * B, true));
-        assert!(wanted(5 * B, true));
+        assert!(!wanted(8 * B, true));
+        assert!(wanted(9 * B, true));
         assert!(compaction_wanted_with(67 * B, 67 * B - (178 << 20), B, true, || true));
         assert!(!compaction_wanted_with(67 * B, 67 * B - (178 << 20), B, true, || false));
         assert!(!wanted(3 * B, false));
-        assert!(wanted(8 * B, false));
+        assert!(!wanted(8 * B, false));
+        assert!(wanted(12 * B, false));
         assert!(!compaction_wanted_with(8 * B, 6 * B, B, false, || unreachable!()));
         assert!(compaction_wanted_with(36 * B, 27 * B, B, false, || unreachable!()));
     }

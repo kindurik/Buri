@@ -22,7 +22,7 @@ export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders' | 'launcher' | 'problems'
-export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'vice' | 'ocean' | 'leonida' | 'zinc' | 'chalk'
+export type BackendPresetId = 'carbon' | 'ember' | 'obsidian' | 'paper' | 'vice' | 'ocean' | 'leonida' | 'zinc' | 'chalk'
 export type PresetId = BackendPresetId | 'ink'
 
 export interface Paths {
@@ -48,9 +48,12 @@ export interface LaunchOptions {
   dlssInt8: string
   rt: string
   mipBias: number | null
+  mipBiasAuto: boolean
   subrenderWorkers: number
   lazyPipelines: boolean
+  nvPsoLean: boolean
   nvExactQuads: boolean
+  colourFilter: boolean
   stableTextures: boolean
   adaptiveVram: boolean
   driverCachePressure: boolean
@@ -124,6 +127,7 @@ export interface PlatformFacts {
 export interface Config {
   linux?: LinuxOptions
   rainFixDefaultV090: boolean
+  carbonThemeV030?: boolean
   rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions

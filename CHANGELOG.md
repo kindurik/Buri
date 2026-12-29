@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0 - Buri (GTX-Tuned Darner SH GI, 6 GB VRAM Overhaul, Disocclusion Ghosting Fix & Stealth Carbon Launcher)
+
+### Non-DXR Lighting, Reflections & Visual Accuracy
+- **GTX-Tuned Darner Screen-Space SH GI (`no_rt_ambient`), Light Records & Mirror Ambient (`Cache: NONE`):**
+  - Replaced flat indoor fallback lighting with screen-space spherical-harmonics GI, direct light-record evaluation, and proper mirror ambient handling tailored for non-DXR GPUs.
+  - Tightened `outdoorViewT` doorway/indoor falloff so entering buildings transitions cleanly to natural interior lighting without washing out rooms or crushing shop doorways viewed from outdoors.
+  - Grounded `outSpecTrans` and `reflect_tex` on car/bus windows, glass doors, and indoor parking lots to eliminate unnatural glowing sideways glass reflections.
+- **Character Silhouette & Screen-Edge Disocclusion Ghosting Fix (`Cache: NONE`):**
+  - Fixed character stencil ghosting, phone over-exposure, and window light hang in `no_rt_ambient` by binding current-frame `gbufMatTex` stencil directly at `34fb51b8`.
+  - Synced `34fb51b8` interior specular UAVs (`outSpecAlways`, `outSpec2`, `outSpecTrans`) in lockstep with SH GI `found` inside `no_rt_ambient` so fast camera pans and character movement no longer leave bright white stepped disocclusion trails.
+- **Additional Visual & World Fixes:**
+  - Extended SSR reach, suppressed indoor volumetric fog/god-ray leaks, exposed Series X visual settings, and ported PengVIn water/photo/phone exposure fixes.
+
+### Performance, Stability & 6 GB VRAM Overhaul
+- **6 GB VRAM Architecture (`Cache: NONE`):**
+  - Placed render-target aliasing across 14 formats (`-214 MiB`), lazy depth twins (`-160 MiB`), channel-aware BC4/BC5 auxiliary mip-0 trimming with a `48 MiB` SLRU hot floor, and `1 MiB` `CardGeometryTiles` heaps on `<= 6 GiB` GPUs (zero stranded chunk slack).
+  - Kept `4 MiB` / over-budget residency protection and `6 GB` VRAM target tuning (`#5690`) for stable frametimes without texture thrash.
+- **CPU, GPU & Shader Optimizations (`Cache: FULL`):**
+  - Ported **Tequila** bit-exact `boned_things` and `ground_plants` mesh shader replacements (`Cache: FULL` — triggers a one-time shader cache rebuild on first launch).
+  - Ported **Xiaohu** Tier 1 wins (No-RT `ray_scene` phase-78 skip, `clwb` skip, 6-core spin fixes), **Suspect v2.2–v2.4.0** pacing & 6 GB resilience guards, **Vodka Continued** FedHeap/residency/submit-lock/FSR FG cut-guard/hair & particle fixes, and **PengVIn 0.3.3** stability fixes.
+  - Multi-wave CPU/GPU recording & prep optimizations: selective TLS un-thunking, FMA3 fast-math, `RwLock` VIEWS, unstriped transient descriptor tables, direct-WC `heapfeed` coalescing, `Ahead::take`, `indirect_epoch`, and expanded GTX 1660 SUPER shader profiles.
+
+### Launcher Revamp & Auto-Updater Fixes
+- **Fixed In-Launcher Auto-Updater & Clean `v0.3.0` Versioning:**
+  - Aligned launcher manifests (`Cargo.toml`, `Cargo.lock`, `tauri.conf.json`, `package.json`) and `CHANGELOG.md` to `0.3.0` (pairing with `v0.3.0`+ GitHub release tags), locked update metadata strictly to `kindurik/Buri` on GitHub, and lowered `FIRST_PAIRED_BUILD` to `0.3.0` so in-launcher updates and rollbacks work cleanly from `v0.3.0` onward.
+  - Updated `allowed_release_entry()` in `updater.rs` so self-updates extract Buri's 69 non-inline-RT shaders (`shader-replace/no-rt/*.dxil`) and portable helpers (`Play-Buri.bat`, `Setup-Runtimes-Buri.bat`, `shader-profiles.txt`) cleanly.
+- **Full Buri Identity Overhaul (`Buri Mono` / `Stealth Carbon`):**
+  - Redesigned left-rail cockpit layout with the profile picker moved cleanly into the sidebar (fixing unscrollable Advanced tab), custom geometric **Buri** executable & brand icon, full launcher/overlay Buri rebrand, and removed unrelated Fluxer/Ko-fi links.
+  - Added Buri quick controls directly in the launcher UI: **Natural-Light Colour Filter (`LARP_COLOUR_FILTER`)**, **Auto-Soft Texture Mip Bias (`LARP_MIP_BIAS=auto-soft`)**, and **NVIDIA Lean PSO Preload (`LARP_NV_PSO_LEAN`)**.
+- **Merged PR #2 (`arson121`):**
+  - Added 5 optional Advanced switches (all default OFF): Selective NVIDIA shader preload (`LARP_NV_EXACT_QUADS`), Tequila v0.6.0 stable texture filtering (`LARP_STABLE_TEXTURES`), adaptive VRAM cleanup (`LARP_ADAPTIVE_VRAM`), NVIDIA driver cache RAM trimming (`LARP_DRIVER_CACHE_TRIM=pressure`), and precise FSR frame pacing (`LARP_FSR_PRECISE_PACING`), plus complete translations across all 13 locale catalogs.
+
 ## 0.9.1 - Buri v0.2.0 (GTX 16-Series / 6 GB VRAM & Non-DXR Edition)
 
 ### What's New in Buri v0.2.0

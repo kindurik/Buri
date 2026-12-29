@@ -232,7 +232,8 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    // Title-main runs at priority 15 (`TIME_CRITICAL`), so `THREAD_PRIORITY_HIGHEST` (+2)
+    // stays below title-main while preventing bulk workers from starving submission drain.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;

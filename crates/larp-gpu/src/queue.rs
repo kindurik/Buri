@@ -341,9 +341,7 @@ unsafe impl Send for Ahead {}
 
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
-        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
-        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        let (head, tail) = crate::list::detach_ahead(lists);
         Ahead {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),

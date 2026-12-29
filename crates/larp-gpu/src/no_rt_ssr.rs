@@ -1,24 +1,31 @@
-//! Half-resolution Screen-Space Reflections (SSR) + Screen-Space Color-Bleed GI (SSGI-Lite)
-//! for hosts without DXR Tier 1.1 inline ray tracing (e.g., NVIDIA GTX 16-series).
+//! World-Space 3D Voxel Light Propagation Volume (LPV-GI) + Half-Resolution Screen-Space
+//! Reflections (SSR) + Directional SSGI for hosts without DXR Tier 1.1 inline ray tracing
+//! (e.g., NVIDIA GTX 16-series).
 //!
-//! Two tiny host compute passes (~0.30-0.45 ms total, ~1.8 MB VRAM, zero shader-cache rebuild):
+//! Zero shader-cache invalidation (`Cache: NONE`), ~0.38 MB VRAM for the 3D world clipmap:
 //! 1. [`capture_prev_frame`]: called right before FSR upscaling while pre-upscaled HDR scene color
 //!    and depth are already in `NON_PIXEL_SHADER_RESOURCE`. Downsamples 2x2 into a persistent
 //!    half-res `RGBA16F` texture (`rgb` = pre-filtered HDR color, `a` = closest reversed-Z depth).
-//! 2. [`apply`]: called right after `34fb51b8a0312e82` (Temporal GI & Specular accumulation) at
-//!    half-res (1 thread per 2x2 quad with bilateral depth+normal writeback):
-//!    - **Phase 2 (SSR):** 10-step exponential + 2-step binary march on smooth pixels
-//!      (`roughness < 0.44`: car paint, wet roads, puddles, chrome, polished floors) projecting
-//!      3D reflection rays through `CbPrevVP` into the previous frame's pre-filtered HDR scene,
-//!      blending smoothly over `34fb51b8`'s time-of-day L2 probe sky/horizon fallback.
-//!    - **Phase 3 (SSGI-Lite):** 4-tap normal-biased screen-space color-bleed bounce (neon signs,
-//!      brake lights, headlights, sunlit walls, foliage, indoor lamps) with strict energy clamping
-//!      so diffuse GI gains real multi-bounce color bleed without feedback loops.
+//! 2. [`apply`]: called right after `34fb51b8a0312e82` (Temporal GI & Specular accumulation):
+//!    - **Voxel LPV-GI (32x32x16 @ 1.5 m = 48x48x24 m toroidal world clipmap, 384 KB VRAM):**
+//!      1. `VOXEL_SHIFT_HLSL`: toroidal slice clear when camera crosses 1.5 m cells + gentle decay.
+//!      2. `VOXEL_INJECT_HLSL`: sparse jittered world-space injection of exposure-invariant
+//!         outdoor daylight/street emitters (`!isInterior`) and direct-only indoor lamps/emissives
+//!         (`isInterior`, subtracting current diffuse GI so feedback runaway is impossible).
+//!      3. `VOXEL_PROPAGATE_HLSL` (3 ping-pong hops = ~4.5-5.5 m reach): wall-aware 6-neighbor 3D
+//!         diffusion so real outdoor daylight spills naturally through storefront glass/doorways
+//!         and indoor lamps illuminate rooms even behind the camera while windowless rooms stay dark.
+//!    - **Hybrid Resolve (`SSR_SSGI_HLSL`, half-res with bilateral 2x2 writeback):**
+//!      - **Phase A (Indoor GI):** 6-ray near-field SSGI + hardware-trilinear 3D Voxel LPV gather
+//!        (eliminates pitch-black enterable storefronts from outside and replaces fake flat ambient).
+//!      - **Phase A2 (Outdoor GI):** 4-tap near/mid-field sunlit bounce + horizon crevice grounding.
+//!      - **Phase B (Reflections):** 10-step + 2-binary SSR with 3D Voxel off-screen fallback for
+//!        glass storefronts and angled car windows reflecting behind the camera.
 //!
 //! Completely inert on inline-RT GPUs (`!crate::no_rt_reflect::on()`).
 
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -39,6 +46,7 @@ pub(crate) const GI_MAT_SRV: (usize, u32) = (0, 58);
 pub(crate) const GI_NORM_SRV: (usize, u32) = (1, 2);
 pub(crate) const GI_ROUGH_SRV: (usize, u32) = (1, 6);
 pub(crate) const GI_CAM_BUF: (u8, u32, u32) = (1, 0, 96);
+pub(crate) const GI_EXP_BUF: (u8, u32, u32) = (0, 23, 16);
 pub(crate) const GI_PREV_VP_CBV: (u8, u32) = (1, 27);
 
 pub(crate) const GI_SPEC_ALWAYS_UAV: (usize, u32) = (1, 24);
@@ -49,12 +57,12 @@ pub(crate) const GI_SPECTRANS_UNPACKED_UAV: (usize, u32) = (1, 21);
 pub(crate) const GI_DIFF_PACKED_UAV: (usize, u32) = (1, 23);
 pub(crate) const GI_DIFF_UNPACKED_UAV: (usize, u32) = (1, 22);
 
-/// Whether the no-RT screen-space pass should run.
-/// Enabled on all non-inline-RT GPUs:
-/// - `> 6 GiB`: half-res HDR capture (`640x360`, ~1.8 MB) running glossy SSR + Real Indoor SSGI.
-/// - `<= 6 GiB` (e.g. GTX 1660 SUPER): quarter-res L2-resident HDR capture (`320x180`, ~0.45 MB)
-///   running **Real Indoor SSGI only** (`!isInterior` early-outs immediately so outdoors is 100%
-///   untouched at ~0.01 ms and indoors gains real window/door/lamp/neon bounce at ~0.2 ms).
+/// Toroidal 3D Voxel LPV grid dimensions (`32 x 32 x 16` @ 1.5 m = `48 x 48 x 24` m).
+const VOXEL_W: u32 = 32;
+const VOXEL_H: u32 = 32;
+const VOXEL_D: u32 = 16;
+
+/// Whether the no-RT screen-space + 3D voxel GI pass should run.
 #[inline]
 pub(crate) fn on() -> bool {
     crate::no_rt_reflect::on()
@@ -85,7 +93,6 @@ pub(crate) fn depth_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 /// Whether `fmt` is a packed 32-bit RGB9E5 UAV vs unpacked float3/float4 UAV.
-/// Accepts resolved view formats (`R32_UINT`, `R32_FLOAT`, `RGBA16F`, `R11G11B10F`) and typeless fallbacks.
 pub(crate) fn is_packed_uav_format(fmt: DXGI_FORMAT) -> Option<bool> {
     match fmt.0 {
         39 | 41 | 42 | 67 => Some(true),
@@ -124,8 +131,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 p0 = id.xy * scale;
 
     if (scale >= 4u) {
-        // 4x4 pre-filtered capture (quarter-res, ~0.45 MB at 720p): 8 checkerboard-distributed
-        // taps capture thin window blinds, neon tubes, and lamps with zero specular aliasing.
         static const uint2 kOff[8] = {
             uint2(0u, 0u), uint2(2u, 0u), uint2(0u, 2u), uint2(2u, 2u),
             uint2(1u, 1u), uint2(3u, 1u), uint2(1u, 3u), uint2(3u, 3u)
@@ -145,7 +150,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         float  sumW = 0.0f;
         [unroll]
         for (uint j = 0u; j < 8u; ++j) {
-            // Keep sky/far window pixels contributing through mullions while preserving depth edges.
             float w = (abs(dTap[j] - dMax) <= tol) ? 1.0f : 0.30f;
             sumC += cTap[j] * w;
             sumW += w;
@@ -182,74 +186,100 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-const EMA_HLSL: &[u8] = br#"
-cbuffer Params : register(b0) { uint4 dims; }; // prevW, prevH, resetFlag, unused
-Texture2D<float4> srcScene : register(t0);
-RWTexture2D<float4> dstEma : register(u0);
+/// Pass 1 (Voxel LPV): clears newly entered toroidal border slices when the camera crosses
+/// 1.5 m world cells (or full-clears on init/teleport) and applies gentle temporal decay.
+const VOXEL_SHIFT_HLSL: &[u8] = br#"
+cbuffer Params : register(b0) {
+    uint4 dims;   // fullW, fullH, prevW, prevH
+    uint4 cfg;    // camBias, flags, frameIdx, expBias
+};
+cbuffer CbPrevVP : register(b1) {
+    float4 prevVp[30];
+};
+RWTexture3D<float4> voxelSurf  : register(u0);
+RWTexture2D<int4>   camCellTex : register(u1);
 
-static const float3 EMA_LUMA = float3(0.2126f, 0.7152f, 0.0722f);
-groupshared float3 g_sum[64];
+static const float INV_CELL = 1.0f / 1.5f;
 
-float3 soft_ema_hdr(float3 c) {
-    c = (c == c) ? max(c, 0.0f) : 0.0f;
-    float l = dot(c, EMA_LUMA);
-    if (l > 2.5f) {
-        c *= (2.5f + log2(1.0f + l - 2.5f) * 0.5f) / l;
-    }
-    return min(c, 6.0f);
+int wrap_rel(int coord, int center, int halfSz, int mask) {
+    return ((coord - center + halfSz) & mask) - halfSz;
 }
 
-[numthreads(8, 8, 1)]
-void main(uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
-    uint px = min(((gtid.x * 2u + 1u) * dims.x) / 16u, max(dims.x, 1u) - 1u);
-    uint py = min(((gtid.y * 2u + 1u) * dims.y) / 16u, max(dims.y, 1u) - 1u);
-    g_sum[gidx] = soft_ema_hdr(srcScene.Load(int3(px, py, 0)).rgb);
-    GroupMemoryBarrierWithGroupSync();
-
-    [unroll]
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (gidx < s) {
-            g_sum[gidx] += g_sum[gidx + s];
-        }
-        GroupMemoryBarrierWithGroupSync();
+bool in_cleared_slice(int coord, int prevC, int curC, int halfSz, int mask) {
+    int delta = curC - prevC;
+    if (delta == 0) return false;
+    int rel = wrap_rel(coord, curC, halfSz, mask);
+    if (delta > 0) {
+        return rel >= (halfSz - delta);
+    } else {
+        return rel < (-halfSz - delta);
     }
+}
 
-    if (gidx == 0u) {
-        float3 frameAvg = g_sum[0] * (1.0f / 64.0f);
-        float3 prev = dstEma[uint2(0u, 0u)].rgb;
-        prev = (prev == prev) ? max(prev, 0.0f) : 0.0f;
-        float3 nextEma = (dims.z != 0u) ? frameAvg : lerp(prev, frameAvg, 0.045f);
-        dstEma[uint2(0u, 0u)] = float4(min(nextEma, 3.0f), 1.0f);
+[numthreads(8, 8, 4)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= 32u || id.y >= 32u || id.z >= 16u) return;
+
+    float3 camPos = -prevVp[12].xyz;
+    if (any(isnan(camPos)) || any(isinf(camPos))) camPos = 0.0f;
+    int3 curCell = int3(floor(camPos * INV_CELL));
+
+    int4 prevStored = camCellTex[uint2(0u, 0u)];
+    bool firstFrame = (cfg.z == 0u) || (prevStored.w == 0);
+    int3 prevCell = prevStored.xyz;
+    int3 delta = abs(curCell - prevCell);
+    bool fullClear = firstFrame || (delta.x >= 16) || (delta.y >= 16) || (delta.z >= 8);
+
+    bool clearThis = fullClear
+        || in_cleared_slice((int)id.x, prevCell.x, curCell.x, 16, 31)
+        || in_cleared_slice((int)id.y, prevCell.y, curCell.y, 16, 31)
+        || in_cleared_slice((int)id.z, prevCell.z, curCell.z, 8, 15);
+
+    if (clearThis) {
+        voxelSurf[id] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        float4 cur = voxelSurf[id];
+        if (any(isnan(cur)) || any(isinf(cur))) {
+            cur = 0.0f;
+        }
+        // Gentle temporal decay keeps time-of-day, headlights, and moving cars live.
+        voxelSurf[id] = float4(max(cur.rgb, 0.0f) * 0.990f, cur.a * 0.985f);
     }
 }
 "#;
 
-const SSR_SSGI_HLSL: &[u8] = br#"
+/// Pass 2 (Voxel LPV): sparse jittered 64x40 world-space radiance injection.
+/// Stores exposure-invariant world radiance (`prevScene * invPreExp`) so crossing doorways
+/// between bright sun and dim interiors scales instantaneously with zero exposure lag.
+/// Indoors, subtracts current diffuse GI (`max(hit - curDiff * 0.72, 0)`) so only REAL
+/// direct lighting & emissives (lamps, sunlit floor patches, neon, TVs) enter the volume —
+/// guaranteeing zero feedback runaway and genuine dark windowless rooms.
+const VOXEL_INJECT_HLSL: &[u8] = br#"
 cbuffer Params : register(b0) {
     uint4 dims;   // fullW, fullH, prevW, prevH
-    uint4 cfg;    // camBiasBytes, flags, unused, unused
+    uint4 cfg;    // camBias, flags, frameIdx, expBias
 };
 cbuffer CbPrevVP : register(b1) {
     float4 prevVp[30];
 };
 ByteAddressBuffer camBuf : register(t5);
+ByteAddressBuffer expBuf : register(t7);
 
 Texture2D<float4> depthTex     : register(t0);
 Texture2D<float4> gbufNormTex  : register(t1);
-Texture2D<float4> gbufRoughTex : register(t2);
 Texture2D<float4> gbufMatTex   : register(t3);
 Texture2D<float4> prevSceneTex : register(t4);
-Texture2D<float4> roomEmaTex   : register(t6);
 
-RWTexture2D<float4> outSpecAlways : register(u0);
-RWTexture2D<float4> outSpec2      : register(u1);
-RWTexture2D<float4> outSpecTrans  : register(u2);
-RWTexture2D<float4> outDiff       : register(u3);
-RWTexture2D<uint>   outDiffU32    : register(u4);
+RWTexture3D<float4> voxelSurf  : register(u0);
+RWTexture2D<float4> outDiff    : register(u1);
+RWTexture2D<uint>   outDiffU32 : register(u2);
+RWTexture2D<int4>   camCellTex : register(u3);
 
-SamplerState linClamp : register(s0);
+SamplerState linClamp   : register(s0);
+SamplerState pointClamp : register(s1);
 
 static const float3 LUMA_W = float3(0.2126f, 0.7152f, 0.0722f);
+static const float INV_CELL = 1.0f / 1.5f;
 
 float3 decode_oct24(float3 nr) {
     uint3 n8 = uint3(255.0f * nr);
@@ -259,6 +289,281 @@ float3 decode_oct24(float3 nr) {
     float t  = saturate(-nz);
     float2 xy = e + float2((e.x >= 0.0f) ? -t : t, (e.y >= 0.0f) ? -t : t);
     return normalize(float3(xy, nz));
+}
+
+float3 unpack_rgb9e5(uint w) {
+    int e = (int)(w >> 27u) - 24;
+    float sc = exp2((float)e);
+    return float3((float)(w & 511u), (float)((w >> 9u) & 511u), (float)((w >> 18u) & 511u)) * sc;
+}
+
+float3 soft_clamp_world(float3 c, float knee) {
+    c = (c == c) ? max(c, 0.0f) : 0.0f;
+    float l = dot(c, LUMA_W);
+    if (l > knee) {
+        c *= (knee + log2(1.0f + l - knee) * 4.0f) / l;
+    }
+    return min(c, 160.0f);
+}
+
+uint hash_u(uint x) {
+    x = (x ^ 61u) ^ (x >> 16u);
+    x *= 9u;
+    x = x ^ (x >> 4u);
+    x *= 0x27d4eb2du;
+    x = x ^ (x >> 15u);
+    return x;
+}
+
+bool project_prev(float3 posRel, out float2 uvOut, out float rawDepthOut) {
+    float4 clip = posRel.x * prevVp[26] + posRel.y * prevVp[27] + posRel.z * prevVp[28] + prevVp[29];
+    if (clip.w <= 1e-4f) {
+        uvOut = 0.0f;
+        rawDepthOut = 0.0f;
+        return false;
+    }
+    float invW = 1.0f / clip.w;
+    float2 ndc = clip.xy * invW;
+    uvOut = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+    rawDepthOut = clip.z * invW;
+    return (uvOut.x > 0.01f && uvOut.x < 0.99f && uvOut.y > 0.01f && uvOut.y < 0.99f);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= 64u || id.y >= 40u) return;
+
+    float3 camPos = -prevVp[12].xyz;
+    bool camOk = !(any(isnan(camPos)) || any(isinf(camPos)));
+    if (!camOk) camPos = 0.0f;
+    int3 camCell = int3(floor(camPos * INV_CELL));
+    // Update stored camera cell AFTER all 64 shift threadgroups have finished reading it.
+    if (id.x == 0u && id.y == 0u) {
+        camCellTex[uint2(0u, 0u)] = int4(camCell, 1);
+    }
+    if (!camOk) return;
+
+    uint seed = hash_u((id.x * 1973u) ^ (id.y * 9277u) ^ (cfg.z * 26699u));
+    float2 jit = float2((float)(seed & 255u), (float)((seed >> 8u) & 255u)) * (1.0f / 256.0f);
+    float2 uv = (float2(id.xy) + jit) / float2(64.0f, 40.0f);
+    uint2 pix = min(uint2(uv * float2(dims.xy)), dims.xy - 1u);
+
+    float depth = depthTex.Load(int3(pix, 0)).x;
+    if (depth <= 1e-6f) return;
+
+    uint cb = cfg.x;
+    float4 cam8  = asfloat(camBuf.Load4(cb + 8u));
+    float4 cam24 = asfloat(camBuf.Load4(cb + 24u));
+    float3 cam40 = asfloat(camBuf.Load3(cb + 40u));
+
+    float linearZ = cam8.x / max((cam8.y + 1.0f) - depth, 1e-6f);
+    if (linearZ < 0.35f || linearZ > 22.0f) return;
+
+    float2 pixUv = (float2(pix) + 0.5f) / float2(dims.xy);
+    float2 ndc = float2(pixUv.x * 2.0f - 1.0f, 1.0f - pixUv.y * 2.0f);
+    float3 rayDir = float3(
+        cam8.z * ndc.x + cam8.w * ndc.y + cam24.x,
+        cam24.y * ndc.x + cam24.z * ndc.y + cam24.w,
+        cam40.x * ndc.x + cam40.y * ndc.y + cam40.z);
+    float3 posRel = rayDir * linearZ;
+
+    float2 sUV;
+    float rayRawD;
+    if (!project_prev(posRel, sUV, rayRawD)) return;
+
+    float sceneRawD = prevSceneTex.SampleLevel(pointClamp, sUV, 0.0f).a;
+    if (sceneRawD <= 1e-6f) return;
+    float rayZ   = cam8.x / max((cam8.y + 1.0f) - rayRawD, 1e-6f);
+    float sceneZ = cam8.x / max((cam8.y + 1.0f) - sceneRawD, 1e-6f);
+    if (abs(rayZ - sceneZ) > max(0.35f, linearZ * 0.12f)) return;
+
+    float3 N = decode_oct24(gbufNormTex.Load(int3(pix, 0)).xyz);
+    uint matFlags = asuint(gbufMatTex.Load(int3(pix, 0)).y);
+    bool isInterior = ((matFlags & 8u) != 0u);
+
+    // Offset slightly into the air side of the surface so exterior facade radiance stays
+    // on the outside of thin walls and indoor direct emitters sit in the room air.
+    float3 worldPos = posRel + camPos + N * (isInterior ? 0.30f : 0.45f);
+    int3 cell = int3(floor(worldPos * INV_CELL));
+    int3 rel = cell - camCell;
+    if (abs(rel.x) > 14 || abs(rel.y) > 14 || abs(rel.z) > 6) return;
+
+    float2 expRaw = asfloat(expBuf.Load2(cfg.w));
+    float preExp = (expRaw.y == expRaw.y && expRaw.y > 1e-5f && expRaw.y < 1e5f) ? expRaw.y : 1.0f;
+    float invPreExp = (expRaw.x == expRaw.x && expRaw.x > 1e-5f && expRaw.x < 1e5f) ? expRaw.x : (1.0f / preExp);
+    if (abs(invPreExp * preExp - 1.0f) > 0.25f) invPreExp = 1.0f / preExp;
+
+    float3 hitPre = max(prevSceneTex.SampleLevel(linClamp, sUV, 0.0f).rgb, 0.0f);
+    if (any(isnan(hitPre)) || any(isinf(hitPre))) return;
+
+    float3 injectPre = hitPre;
+    if (isInterior && ((cfg.y & 32u) != 0u)) {
+        bool packDiff = (cfg.y & 4u) != 0u;
+        bool diffIsUint = (cfg.y & 128u) != 0u;
+        float3 curDiff = diffIsUint
+            ? unpack_rgb9e5(outDiffU32[pix])
+            : (packDiff ? unpack_rgb9e5(asuint(outDiff[pix].x)) : outDiff[pix].xyz);
+        curDiff = (curDiff == curDiff) ? max(curDiff, 0.0f) : 0.0f;
+        // Inject only real direct lighting & emissives indoors (strictly feedback-free).
+        injectPre = max(hitPre - curDiff * 0.72f, 0.0f);
+    }
+
+    float3 worldRad = soft_clamp_world(injectPre * invPreExp, 64.0f);
+    float  occTag   = isInterior ? -1.0f : 1.0f;
+
+    uint3 coord = uint3(cell & int3(31, 31, 15));
+    float4 oldV = voxelSurf[coord];
+    if (any(isnan(oldV)) || any(isinf(oldV))) oldV = 0.0f;
+
+    float oldWeight = abs(oldV.a);
+    float3 nextRgb;
+    if (oldWeight < 0.05f) {
+        nextRgb = worldRad;
+    } else {
+        // Keep bright localized emitters (lamps, neon, sunlit floor pools) alive inside a 1.5 m cell
+        // instead of letting adjacent dark wall samples wash them out immediately.
+        float3 kept = max(worldRad, oldV.rgb * 0.85f);
+        nextRgb = lerp(oldV.rgb, kept, 0.24f);
+    }
+    float nextOcc = (oldWeight < 0.05f) ? occTag : lerp(oldV.a, occTag, 0.22f);
+    voxelSurf[coord] = float4(nextRgb, nextOcc);
+}
+"#;
+
+/// Pass 3 (Voxel LPV): 4-hop wall-aware 3D Light Propagation Volume diffusion (~6 m reach).
+/// Uses max-dominant aperture propagation blended with neighbor average so 1-sided doorways,
+/// storefront windows, and single ceiling lamps propagate naturally 4-6 m instead of
+/// diluting by (1/6)^4, while solid interior walls (0.28 transmittance) still keep windowless
+/// back rooms genuinely dark.
+const VOXEL_PROPAGATE_HLSL: &[u8] = br#"
+cbuffer Params : register(b0) {
+    uint4 dims;   // passIdx, unused, unused, unused
+    uint4 cfg;    // unused
+};
+cbuffer CbPrevVP : register(b1) {
+    float4 prevVp[30];
+};
+Texture3D<float4>   srcProp   : register(t0);
+Texture3D<float4>   voxelSurf : register(t1);
+RWTexture3D<float4> dstProp   : register(u0);
+
+static const float INV_CELL = 1.0f / 1.5f;
+
+int wrap_rel(int coord, int center, int halfSz, int mask) {
+    return ((coord - center + halfSz) & mask) - halfSz;
+}
+
+float3 gather_nb(int3 id, int3 rel, int3 dir, float selfOcc, out float wOut) {
+    int3 nbRel = rel + dir;
+    if (abs(nbRel.x) > 15 || abs(nbRel.y) > 15 || abs(nbRel.z) > 7) {
+        wOut = 0.0f;
+        return 0.0f;
+    }
+    uint3 nc = uint3((id + dir) & int3(31, 31, 15));
+    float4 nb = srcProp.Load(int4(nc, 0));
+    float  nbOcc = voxelSurf.Load(int4(nc, 0)).a;
+    // Transmittance: air/doorways transmit freely; storefront glass passes ~68%;
+    // interior-to-interior solid walls strongly attenuate cross-room leakage (0.28).
+    float trans = 0.84f;
+    if (selfOcc < -0.25f && nbOcc < -0.25f) {
+        trans = 0.28f;
+    } else if (selfOcc < -0.25f && nbOcc > 0.25f) {
+        trans = 0.68f;
+    } else if (selfOcc > 0.25f) {
+        trans = 0.78f;
+    }
+    float3 c = max(nb.rgb, 0.0f) * trans;
+    wOut = (dot(c, float3(0.2126f, 0.7152f, 0.0722f)) > 1e-4f) ? trans : 0.0f;
+    return c;
+}
+
+[numthreads(8, 8, 4)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= 32u || id.y >= 32u || id.z >= 16u) return;
+
+    float3 camPos = -prevVp[12].xyz;
+    if (any(isnan(camPos)) || any(isinf(camPos))) camPos = 0.0f;
+    int3 camCell = int3(floor(camPos * INV_CELL));
+
+    int3 rel = int3(
+        wrap_rel((int)id.x, camCell.x, 16, 31),
+        wrap_rel((int)id.y, camCell.y, 16, 31),
+        wrap_rel((int)id.z, camCell.z, 8, 15));
+
+    float4 surf = voxelSurf.Load(int4(id, 0));
+    float4 self = srcProp.Load(int4(id, 0));
+    float  selfOcc = surf.a;
+
+    float w0, w1, w2, w3, w4, w5;
+    float3 c0 = gather_nb(int3(id), rel, int3( 1,  0,  0), selfOcc, w0);
+    float3 c1 = gather_nb(int3(id), rel, int3(-1,  0,  0), selfOcc, w1);
+    float3 c2 = gather_nb(int3(id), rel, int3( 0,  1,  0), selfOcc, w2);
+    float3 c3 = gather_nb(int3(id), rel, int3( 0, -1,  0), selfOcc, w3);
+    float3 c4 = gather_nb(int3(id), rel, int3( 0,  0,  1), selfOcc, w4);
+    float3 c5 = gather_nb(int3(id), rel, int3( 0,  0, -1), selfOcc, w5);
+
+    float  wSum  = w0 + w1 + w2 + w3 + w4 + w5;
+    float3 sumNb = c0 + c1 + c2 + c3 + c4 + c5;
+    float3 maxNb = max(max(max(c0, c1), max(c2, c3)), max(c4, c5));
+    // Active-neighbor average blended with brightest directional aperture face:
+    // preserves physical ~0.62x per 1.5 m hop falloff for single doorways/lamps without 1/6 dilution.
+    float3 avgNb = (wSum > 1e-4f) ? (sumNb / max(wSum, 1.0f)) : 0.0f;
+    float3 prop  = lerp(avgNb, maxNb, 0.72f) * 0.76f;
+
+    float3 selfRad = max(self.rgb, 0.0f);
+    float3 surfRad = max(surf.rgb, 0.0f);
+
+    float3 outRad = max(prop, max(selfRad * 0.68f, surfRad * 0.90f));
+    float outConf = saturate(max(abs(selfOcc), wSum * (1.0f / 6.0f)));
+    dstProp[id] = float4(outRad, outConf);
+}
+"#;
+
+const SSR_SSGI_HLSL: &[u8] = br#"
+cbuffer Params : register(b0) {
+    uint4 dims;   // fullW, fullH, prevW, prevH
+    uint4 cfg;    // camBiasBytes, flags, frameIdx, expBiasBytes
+};
+cbuffer CbPrevVP : register(b1) {
+    float4 prevVp[30];
+};
+ByteAddressBuffer camBuf : register(t5);
+ByteAddressBuffer expBuf : register(t7);
+
+Texture2D<float4> depthTex     : register(t0);
+Texture2D<float4> gbufNormTex  : register(t1);
+Texture2D<float4> gbufRoughTex : register(t2);
+Texture2D<float4> gbufMatTex   : register(t3);
+Texture2D<float4> prevSceneTex : register(t4);
+Texture3D<float4> voxelPropTex : register(t6);
+
+RWTexture2D<float4> outSpecAlways   : register(u0);
+RWTexture2D<float4> outSpec2        : register(u1);
+RWTexture2D<float4> outSpecTrans    : register(u2);
+RWTexture2D<float4> outDiff         : register(u3);
+RWTexture2D<uint>   outDiffU32      : register(u4);
+RWTexture2D<uint>   outSpec2U32     : register(u5);
+RWTexture2D<uint>   outSpecTransU32 : register(u6);
+
+SamplerState linClamp   : register(s0);
+SamplerState pointClamp : register(s1);
+SamplerState linWrap    : register(s2);
+
+static const float3 LUMA_W = float3(0.2126f, 0.7152f, 0.0722f);
+static const float3 INV_GRID_METERS = float3(1.0f / 48.0f, 1.0f / 48.0f, 1.0f / 24.0f);
+
+float3 decode_oct24(float3 nr) {
+    uint3 n8 = uint3(255.0f * nr);
+    uint n24 = n8.x | (n8.y << 8u) | (n8.z << 16u);
+    float2 e = 0.000488400517f * float2(n24 & 4095u, (n24 >> 12u) & 4095u) - 1.0f;
+    float nz = 1.0f - abs(e.x) - abs(e.y);
+    float t  = saturate(-nz);
+    float2 xy = e + float2((e.x >= 0.0f) ? -t : t, (e.y >= 0.0f) ? -t : t);
+    return normalize(float3(xy, nz));
+}
+
+float decode_mat_rough(float normW) {
+    return (float)(((uint)(255.0f * saturate(normW) + 0.5f)) & 127u) * 0.00787401572f;
 }
 
 uint pack_rgb9e5(float3 rgb) {
@@ -320,6 +625,18 @@ float3 soft_clamp_hdr(float3 c, float knee) {
     return c;
 }
 
+// Hardware toroidal trilinear sample of the 3D World-Space Voxel LPV, converted back into
+// current frame pre-exposed linear HDR space via `preExp`.
+float3 sample_voxel_lpv(float3 sampleWorldPos, float3 camPos, float preExp, out float fadeOut) {
+    float3 d = abs(sampleWorldPos - camPos) / float3(20.5f, 20.5f, 10.0f);
+    float m = max(d.x, max(d.y, d.z));
+    fadeOut = 1.0f - smoothstep(0.75f, 1.0f, m);
+    if (fadeOut <= 0.001f) return 0.0f;
+    float3 uvw = sampleWorldPos * INV_GRID_METERS;
+    float3 wRad = max(voxelPropTex.SampleLevel(linWrap, uvw, 0.0f).rgb, 0.0f);
+    return soft_clamp_hdr(wRad * preExp, 3.5f) * fadeOut;
+}
+
 bool project_prev(float3 posRel, out float2 uvOut, out float rawDepthOut) {
     float4 r0 = prevVp[26];
     float4 r1 = prevVp[27];
@@ -343,33 +660,66 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 basePix = id.xy * 2u;
     if (basePix.x >= dims.x || basePix.y >= dims.y) return;
 
-    uint2 centerPix = min(basePix, dims.xy - 1u);
+    // Rotate the primary 2x2 quad tap in 4-frame Bayer order so diagonal cracks and
+    // thin edges never freeze into static 2x2 staircases under temporal upscaling.
+    static const uint2 QUAD_OFF[4] = { uint2(0u, 0u), uint2(1u, 1u), uint2(1u, 0u), uint2(0u, 1u) };
+    uint2 centerPix = min(basePix + QUAD_OFF[(cfg.z + ((id.x ^ id.y) & 1u) * 2u) & 3u], dims.xy - 1u);
     uint flags = cfg.y;
-    bool skipSsr = (flags & 64u) != 0u;
-    bool hasDiff = (flags & 32u) != 0u;
+    bool skipSsr    = (flags & 64u) != 0u;
+    bool hasDiff    = (flags & 32u) != 0u;
+    bool skipInSsgi = (flags & 1024u) != 0u;
 
     uint matFlags = asuint(gbufMatTex.Load(int3(centerPix, 0)).y);
     bool isInterior = ((matFlags & 8u) != 0u);
 
-    // On <= 6 GiB cards (skipSsr), exit outdoors immediately (~0.01 ms, 100% untouched outdoors).
-    if (!isInterior && skipSsr) return;
+    // Scan the 2x2 quad for the glossiest valid pixel so 1-2 px thin balcony railings,
+    // car rooflines, and windshield edges are never skipped by a 2x2 grid phase miss.
+    uint2  ssrPix    = centerPix;
+    float4 ssrNormNR = gbufNormTex.Load(int3(centerPix, 0));
+    float  ssrRough  = decode_mat_rough(ssrNormNR.w);
+    float  ssrDepth  = depthTex.Load(int3(centerPix, 0)).x;
+    bool   ssrHas    = (!skipSsr) && (ssrDepth > 1e-6f) && (ssrRough < 0.42f);
+    if (!skipSsr) {
+        [unroll]
+        for (uint qy = 0u; qy < 2u; ++qy) {
+            [unroll]
+            for (uint qx = 0u; qx < 2u; ++qx) {
+                uint2 qPix = basePix + uint2(qx, qy);
+                if (qPix.x >= dims.x || qPix.y >= dims.y || (qPix.x == centerPix.x && qPix.y == centerPix.y)) continue;
+                float qD = depthTex.Load(int3(qPix, 0)).x;
+                if (qD <= 1e-6f) continue;
+                float4 qNR = gbufNormTex.Load(int3(qPix, 0));
+                float  qR  = decode_mat_rough(qNR.w);
+                if (qR < 0.42f && (!ssrHas || qR < ssrRough)) {
+                    ssrPix    = qPix;
+                    ssrNormNR = qNR;
+                    ssrRough  = qR;
+                    ssrDepth  = qD;
+                    ssrHas    = true;
+                }
+            }
+        }
+    }
 
-    uint roughWord = asuint(gbufRoughTex.Load(int3(centerPix, 0)).x);
-    float rough4 = (float)(roughWord & 15u) * 0.0666666701f;
-    bool wantSsr  = (!skipSsr) && (rough4 < 0.28f);
-    bool wantSsgi = isInterior && hasDiff;
-    if (!wantSsr && !wantSsgi) return;
+    bool wantSsr     = ssrHas;
+    bool wantInSsgi  = isInterior && hasDiff && !skipInSsgi;
+    bool wantOutSsgi = (!isInterior) && (!skipSsr) && hasDiff;
+    bool wantTrans   = (!skipSsr) && ((flags & 16u) != 0u);
+    if (!wantSsr && !wantInSsgi && !wantOutSsgi && !wantTrans) return;
+
+    float4 normNR  = gbufNormTex.Load(int3(centerPix, 0));
 
     float depth = depthTex.Load(int3(centerPix, 0)).x;
-    if (depth <= 1e-6f) return;
+    if (depth <= 1e-6f && !wantSsr) return;
 
     uint cb = cfg.x;
     float4 cam8  = asfloat(camBuf.Load4(cb + 8u));
     float4 cam24 = asfloat(camBuf.Load4(cb + 24u));
     float3 cam40 = asfloat(camBuf.Load3(cb + 40u));
 
-    float linearZ = cam8.x / max((cam8.y + 1.0f) - depth, 1e-6f);
-    if (linearZ > 90.0f || linearZ < 0.08f) return;
+    float linearZ = (depth > 1e-6f) ? (cam8.x / max((cam8.y + 1.0f) - depth, 1e-6f)) : 1000.0f;
+    bool centerValid = (depth > 1e-6f) && (linearZ <= 90.0f) && (linearZ >= 0.08f);
+    if (!centerValid && !wantSsr) return;
 
     float2 invFull = 1.0f / float2((float)dims.x, (float)dims.y);
     float2 uv  = (float2(centerPix) + 0.5f) * invFull;
@@ -379,23 +729,32 @@ void main(uint3 id : SV_DispatchThreadID) {
         cam24.y * ndc.x + cam24.z * ndc.y + cam24.w,
         cam40.x * ndc.x + cam40.y * ndc.y + cam40.z);
     float3 pos = rayDirView * linearZ;
-    float3 viewDir = normalize(pos);
+    float3 N = decode_oct24(normNR.xyz);
 
-    float3 N = decode_oct24(gbufNormTex.Load(int3(centerPix, 0)).xyz);
+    float3 camPos = -prevVp[12].xyz;
+    bool camValid = !(any(isnan(camPos)) || any(isinf(camPos)));
+    if (!camValid) camPos = 0.0f;
+    float3 worldPos = pos + camPos;
 
-    bool packSpec2  = (flags & 1u) != 0u;
-    bool packTrans  = (flags & 2u) != 0u;
-    bool packDiff   = (flags & 4u) != 0u;
-    bool hasSpec2   = (flags & 8u) != 0u;
-    bool hasTrans   = (flags & 16u) != 0u;
-    bool diffIsUint = (flags & 128u) != 0u;
+    float2 expRaw = asfloat(expBuf.Load2(cfg.w));
+    float preExp = (expRaw.y == expRaw.y && expRaw.y > 1e-5f && expRaw.y < 1e5f) ? expRaw.y : 1.0f;
 
-    // ---- Phase A: Real Indoor Screen-Space GI (SSGI, strictly isInterior only) ----
-    // Marches 6 spatio-temporally rotated cosine-weighted hemisphere rays against prevSceneTex
-    // (real lit HDR windows, open doors, sunlit floors, lamps, pink neon, colored walls) and
-    // blends via an exact feedback-free convex fixed-point update into 34fb51b8's outDiff
-    // (steady state = 0.275 * warmBase + 0.725 * realSSGI, with free motion-aware temporal denoising).
-    if (wantSsgi && linearZ < 45.0f) {
+    bool packSpec2   = (flags & 1u) != 0u;
+    bool packTrans   = (flags & 2u) != 0u;
+    bool packDiff    = (flags & 4u) != 0u;
+    bool hasSpec2    = (flags & 8u) != 0u;
+    bool hasTrans    = (flags & 16u) != 0u;
+    bool diffIsUint  = (flags & 128u) != 0u;
+    bool spec2IsUint = (flags & 256u) != 0u;
+    bool transIsUint = (flags & 512u) != 0u;
+
+    // ---- Phase A: Real World-Space 3D Voxel LPV + Near-Field SSGI (isInterior) ----
+    // Replaces flat roomEma & fixes pitch-black enterable storefronts seen from outside:
+    // - Hardware-trilinear 3D Voxel LPV provides true exposure-invariant daylight spill through
+    //   windows/doorways and 3D bounce from behind-camera lamps/sunlit floors.
+    // - 6-ray cosine-weighted SSGI adds crisp near-field contact bounce and color bleed.
+    // - Windowless unlit rooms read ~0 in both -> genuinely dark, zero fake ambient floor.
+    if (centerValid && wantInSsgi && linearZ < 45.0f) {
         float sg = (N.z >= 0.0f) ? 1.0f : -1.0f;
         float invD = 1.0f / (N.z + sg);
         float a = N.y * invD;
@@ -409,11 +768,26 @@ void main(uint3 id : SV_DispatchThreadID) {
         float ang0 = (bayer4x4(id.xy) + frac((float)(frame & 63u) * 0.61803399f)) * 6.2831853f;
         float3 posStart = pos + N * (0.04f + 0.008f * linearZ);
 
-        // Smooth room-average multi-bounce EMA used strictly for off-screen / behind-camera rays
-        // (decays to ~0 in unlit dark rooms; keeps warm wrap-around bounce when turning away from windows).
-        float3 roomEma = max(roomEmaTex.Load(int3(0, 0, 0)).rgb, 0.0f);
-        float  emaL    = dot(roomEma, LUMA_W);
-        float3 offBounce = min(lerp(roomEma, emaL * float3(1.04f, 0.99f, 0.93f), 0.30f) * 0.30f, 0.38f);
+        // Directional 2-distance 3D Voxel LPV gather along surface normal N, plus a
+        // doorway-sightline sample toward `camPos` and camera-position ambient `vCam`.
+        // On No-RT, RAGE zeroes sky-ambient on interior pixels (`bit 0x08`) because retail
+        // relies on RTGI. When the camera is outdoors (bright `vCam`), daylight exposure
+        // crushes unlit shop doorways into a black void unless doorway bounce matches the
+        // camera's exposure scale; in closed dark rooms `vCam`/`vDoor` are ~0 so they stay dark.
+        float vFade0 = 0.0f, vFade1 = 0.0f, vFade2 = 0.0f, vFadeC = 0.0f;
+        float3 vNear = camValid ? sample_voxel_lpv(worldPos + N * 1.10f, camPos, preExp, vFade0) : 0.0f;
+        float3 vFar  = camValid ? sample_voxel_lpv(worldPos + N * 2.50f, camPos, preExp, vFade1) : 0.0f;
+        float3 toCam = normalize(camPos - worldPos);
+        float doorStep = min(linearZ * 0.55f, 4.00f);
+        float3 vDoor = camValid ? sample_voxel_lpv(worldPos + toCam * doorStep, camPos, preExp, vFade2) : 0.0f;
+        float3 vCam  = camValid ? sample_voxel_lpv(camPos, camPos, preExp, vFadeC) : 0.0f;
+        float doorFalloff = 1.0f - smoothstep(6.0f, 26.0f, linearZ);
+        float3 doorFill = max(vDoor, vCam * 0.65f) * (1.85f * doorFalloff);
+        float3 voxelIrr = max(
+            (vNear * 0.62f + vFar * 0.38f) * 2.20f,
+            doorFill
+        );
+        float  voxelLuma = dot(voxelIrr, LUMA_W);
 
         float3 ssgiSum = 0.0f;
         [loop]
@@ -439,62 +813,72 @@ void main(uint3 id : SV_DispatchThreadID) {
                 float2 sUV;
                 float rayRawD;
                 if (!project_prev(sPos, sUV, rayRawD)) {
-                    rayRad = offBounce * ((st == 0u) ? 1.0f : 0.85f);
+                    // Off-screen / behind camera: sample true 3D World-Space Voxel LPV!
+                    rayRad = voxelIrr * ((st == 0u) ? 0.95f : 0.82f);
                     hitSurf = true;
                     break;
                 }
                 lastUV = sUV;
                 lastValid = true;
-                float4 prevS = prevSceneTex.SampleLevel(linClamp, sUV, 0.0f);
-                float sceneRawD = prevS.a;
+                float sceneRawD = prevSceneTex.SampleLevel(pointClamp, sUV, 0.0f).a;
                 if (sceneRawD > 1e-6f) {
                     float rayZ   = cam8.x / max((cam8.y + 1.0f) - rayRawD, 1e-6f);
                     float sceneZ = cam8.x / max((cam8.y + 1.0f) - sceneRawD, 1e-6f);
                     float dz     = rayZ - sceneZ;
                     float thick  = 0.26f + 0.26f * dist;
                     if (dz > 0.03f && dz < thick) {
-                        // Case A: Real indoor surface hit (sunlit floor, blinds, lamp, neon, wall).
+                        float3 hitRgb = prevSceneTex.SampleLevel(linClamp, sUV, 0.0f).rgb;
                         float2 edge = min(sUV, 1.0f - sUV);
                         float eFade = smoothstep(0.01f, 0.08f, min(edge.x, edge.y));
                         float dAtten = 1.0f / (1.0f + 0.025f * dist * dist);
-                        rayRad = soft_clamp_hdr(prevS.rgb, 4.5f) * (eFade * dAtten);
+                        float3 screenHit = soft_clamp_hdr(hitRgb, 4.5f) * (eFade * dAtten);
+                        // If a ray clips a dark foreground storefront frame/wall while real 3D
+                        // daylight/lamp radiance occupies this voxel, preserve directional LPV fill.
+                        float hitL = dot(screenHit, LUMA_W);
+                        rayRad = (hitL < voxelLuma * 0.55f) ? max(screenHit, voxelIrr * 0.62f) : screenHit;
                         hitSurf = true;
                         break;
                     }
                 } else {
-                    // Case B1: Unobstructed ray hit open sky through a window or open doorway!
+                    float3 skyRgb = prevSceneTex.SampleLevel(linClamp, sUV, 0.0f).rgb;
                     float2 edge = min(sUV, 1.0f - sUV);
                     float eFade = smoothstep(0.01f, 0.08f, min(edge.x, edge.y));
-                    rayRad = soft_clamp_hdr(prevS.rgb, 5.0f) * (eFade * 1.05f);
+                    rayRad = soft_clamp_hdr(skyRgb, 5.0f) * (eFade * 1.05f);
                     hitSurf = true;
                     break;
                 }
                 dist *= 2.02f;
             }
 
-            if (!hitSurf && lastValid) {
-                // Case B2: Unobstructed ray passed out a window/balcony door to far sunlit outdoors.
-                float4 farS = prevSceneTex.SampleLevel(linClamp, lastUV, 0.0f);
-                float farZ = (farS.a > 1e-6f) ? (cam8.x / max((cam8.y + 1.0f) - farS.a, 1e-6f)) : 1000.0f;
-                if (farZ > linearZ + 4.0f) {
-                    float2 edge = min(lastUV, 1.0f - lastUV);
-                    float eFade = smoothstep(0.01f, 0.08f, min(edge.x, edge.y));
-                    rayRad = soft_clamp_hdr(farS.rgb, 4.5f) * (eFade * 0.88f);
+            if (!hitSurf) {
+                if (lastValid) {
+                    float farD = prevSceneTex.SampleLevel(pointClamp, lastUV, 0.0f).a;
+                    float farZ = (farD > 1e-6f) ? (cam8.x / max((cam8.y + 1.0f) - farD, 1e-6f)) : 1000.0f;
+                    if (farZ > linearZ + 4.0f) {
+                        float3 farRgb = prevSceneTex.SampleLevel(linClamp, lastUV, 0.0f).rgb;
+                        float2 edge = min(lastUV, 1.0f - lastUV);
+                        float eFade = smoothstep(0.01f, 0.08f, min(edge.x, edge.y));
+                        rayRad = max(soft_clamp_hdr(farRgb, 4.5f) * (eFade * 0.88f), voxelIrr * 0.72f);
+                    } else {
+                        rayRad = voxelIrr * 0.80f;
+                    }
+                } else {
+                    rayRad = voxelIrr * 0.85f;
                 }
             }
             ssgiSum += rayRad;
         }
 
-        // Physical energy-conserving indoor bounce (loop gain = albedo * 0.82 * 0.87 <= 0.36 << 1.0).
-        float3 ssgiBounce = (ssgiSum * (1.0f / 6.0f)) * 0.82f;
-        // Gently soften excess chroma ~22% so strong colored curtains/neon look architectural, not neon-dyed.
+        float3 ssgiBounce = (ssgiSum * (1.0f / 6.0f)) * 0.96f;
+        // Preserve full directional world-space voxel daylight/lamp fill when SSGI hits dark walls.
+        ssgiBounce = max(ssgiBounce, voxelIrr * 0.95f);
+
         float bLuma = dot(ssgiBounce, LUMA_W);
-        ssgiBounce = lerp(ssgiBounce, bLuma.xxx, 0.22f);
-        if (bLuma > 1.40f) {
-            ssgiBounce *= (1.40f + log2(1.0f + bLuma - 1.40f) * 0.45f) / bLuma;
+        ssgiBounce = lerp(ssgiBounce, bLuma.xxx, 0.16f);
+        if (bLuma > 1.85f) {
+            ssgiBounce *= (1.85f + log2(1.0f + bLuma - 1.85f) * 0.45f) / bLuma;
         }
-        // Near-zero dark-room floor (below auto-exposure max clamp) so rooms with zero light sources
-        // stay genuinely dark, while windows, open doors, sunlit floors, and lamps light rooms naturally.
+        // Near-zero dark-room floor: rooms with zero windows/lights stay genuinely dark.
         float3 targetDiff = max(ssgiBounce, float3(0.00004f, 0.00004f, 0.00004f));
 
         [unroll]
@@ -515,7 +899,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                 float3 curDiff = diffIsUint
                     ? unpack_rgb9e5(outDiffU32[px])
                     : read_uav_rgb(outDiff, px, packDiff);
-                float3 nextDiff = lerp(curDiff, targetDiff, 0.30f);
+                float curL = dot(max(curDiff, 0.0f), LUMA_W);
+                float tgtL = dot(targetDiff, LUMA_W);
+                float w = (tgtL > curL) ? 0.88f : 0.30f;
+                float3 nextDiff = lerp(curDiff, targetDiff, w);
                 if (diffIsUint) {
                     outDiffU32[px] = pack_rgb9e5(nextDiff);
                 } else {
@@ -525,103 +912,298 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    if (!wantSsr) return;
+    // ---- Phase A2: Outdoor Sun-Bounce + Horizon Crevice Grounding (< 32 m) ----
+    // Same 4 hemisphere taps compute BOTH:
+    // 1. Warm sunlit-concrete/wall/neon indirect bounce into shaded facades, overhangs, and characters.
+    // 2. Real near-field horizon occlusion for sculptural RTGI-like contact depth under cars,
+    //    curbs, awnings, and doorways (without washing out or greying shadows).
+    if (centerValid && wantOutSsgi && linearZ < 32.0f) {
+        float3 centerDiff = diffIsUint
+            ? unpack_rgb9e5(outDiffU32[centerPix])
+            : read_uav_rgb(outDiff, centerPix, packDiff);
+        float centerLuma = dot(max(centerDiff, 0.0f), LUMA_W);
+        if (centerLuma <= 0.75f) {
+            float sg = (N.z >= 0.0f) ? 1.0f : -1.0f;
+            float invD = 1.0f / (N.z + sg);
+            float a = N.y * invD;
+            float b = N.x * invD;
+            float ab = a * N.x;
+            float3 T = float3(b * sg * N.x - 1.0f, sg * ab, sg * N.x);
+            float3 B = float3(ab, a * N.y - sg, N.y);
 
-    // ---- Phase B: Half-res Screen-Space Reflections (> 6 GiB cards, strictly glossy surfaces) ----
-    float3 R = reflect(viewDir, N);
-    float  rDotV = dot(R, viewDir);
-    if (rDotV <= -0.35f) return;
+            uint frame = cfg.z;
+            uint seed = (id.x * 1973u) ^ (id.y * 9277u) ^ ((frame & 31u) * 26699u);
+            float ang0 = (bayer4x4(id.xy) + frac((float)(frame & 63u) * 0.61803399f)) * 6.2831853f;
+            float3 posStart = pos + N * (0.06f + 0.01f * linearZ);
 
-    float jitter = 0.80f + 0.40f * bayer4x4(id.xy);
-    float dist = 0.35f * jitter;
-    float prevDist = 0.0f;
-    bool hit = false;
-    float2 hitUV = 0.0f;
-    float  hitDist = 0.0f;
-
-    [loop]
-    for (uint step = 0u; step < 8u; ++step) {
-        float3 samplePos = pos + R * dist;
-        float2 sUV;
-        float  rayRawD;
-        if (!project_prev(samplePos, sUV, rayRawD)) {
-            break;
-        }
-        float4 prevSample = prevSceneTex.SampleLevel(linClamp, sUV, 0.0f);
-        float  sceneRawD  = prevSample.a;
-        if (sceneRawD > 1e-6f) {
-            float rayZ   = cam8.x / max((cam8.y + 1.0f) - rayRawD, 1e-6f);
-            float sceneZ = cam8.x / max((cam8.y + 1.0f) - sceneRawD, 1e-6f);
-            float dz     = rayZ - sceneZ;
-            float thick  = 0.20f + 0.10f * dist;
-            if (dz > 0.04f && dz < thick) {
-                float lo = prevDist;
-                float hi = dist;
-                float2 bestUV = sUV;
-                [unroll]
-                for (uint bi = 0u; bi < 2u; ++bi) {
-                    float mid = 0.5f * (lo + hi);
-                    float2 mUV;
-                    float  mRawD;
-                    if (project_prev(pos + R * mid, mUV, mRawD)) {
-                        float mSceneD = prevSceneTex.SampleLevel(linClamp, mUV, 0.0f).a;
-                        float mRayZ   = cam8.x / max((cam8.y + 1.0f) - mRawD, 1e-6f);
-                        float mSceneZ = cam8.x / max((cam8.y + 1.0f) - mSceneD, 1e-6f);
-                        if (mSceneD > 1e-6f && (mRayZ - mSceneZ) > 0.02f) {
-                            hi = mid;
-                            bestUV = mUV;
-                        } else {
-                            lo = mid;
+            float3 bounceSum = 0.0f;
+            float  occSum    = 0.0f;
+            static const float kTapDist[4] = { 0.65f, 1.35f, 2.40f, 4.10f };
+            [unroll]
+            for (uint ti = 0u; ti < 4u; ++ti) {
+                float phi = ang0 + (float)ti * 1.5707963f + 0.30f * (hash_u(seed + ti * 3u) - 0.5f);
+                float sp, cp;
+                sincos(phi, sp, cp);
+                float3 rDir = normalize(T * (cp * 0.74f) + B * (sp * 0.74f) + N * 0.67f);
+                float tapDist = kTapDist[ti] * (0.75f + 0.50f * hash_u(seed + ti * 7u + 1u));
+                float2 sUV;
+                float rayRawD;
+                if (project_prev(posStart + rDir * tapDist, sUV, rayRawD)) {
+                    float sceneRawD = prevSceneTex.SampleLevel(pointClamp, sUV, 0.0f).a;
+                    if (sceneRawD > 1e-6f) {
+                        float rayZ   = cam8.x / max((cam8.y + 1.0f) - rayRawD, 1e-6f);
+                        float sceneZ = cam8.x / max((cam8.y + 1.0f) - sceneRawD, 1e-6f);
+                        float dz     = rayZ - sceneZ;
+                        float zDiff  = abs(sceneZ - linearZ);
+                        float maxZDiff = 1.15f + 1.40f * tapDist;
+                        if (dz > 0.04f && zDiff < (0.85f + 0.65f * tapDist)) {
+                            occSum += 1.0f;
+                        }
+                        if (zDiff < maxZDiff) {
+                            float3 tapRgb = prevSceneTex.SampleLevel(linClamp, sUV, 0.0f).rgb;
+                            float2 edge = min(sUV, 1.0f - sUV);
+                            float eFade = smoothstep(0.01f, 0.08f, min(edge.x, edge.y));
+                            float proxW = 1.0f - saturate(zDiff / maxZDiff);
+                            float dAtten = 1.0f / (1.0f + 0.12f * tapDist * tapDist);
+                            bounceSum += soft_clamp_hdr(tapRgb, 4.0f) * (eFade * proxW * dAtten);
                         }
                     }
                 }
-                hit = true;
-                hitUV = bestUV;
-                hitDist = hi;
-                break;
+            }
+
+            float distFade = 1.0f - smoothstep(20.0f, 32.0f, linearZ);
+            float occ = occSum * 0.25f;
+            float creviceAo = lerp(1.0f, 0.84f, smoothstep(0.25f, 0.95f, occ) * distFade);
+            float3 outBounce = (bounceSum * 0.25f) * 0.62f;
+            float outLuma = dot(outBounce, LUMA_W);
+            bool doCrevice = (creviceAo < 0.985f);
+            bool doBounce  = (outLuma > 0.003f && outLuma > centerLuma * 0.72f);
+
+            if ((doCrevice || doBounce) && distFade > 0.01f) {
+                float blendW = 0.38f * distFade;
+                [unroll]
+                for (uint qy = 0u; qy < 2u; ++qy) {
+                    [unroll]
+                    for (uint qx = 0u; qx < 2u; ++qx) {
+                        uint2 px = basePix + uint2(qx, qy);
+                        if (px.x >= dims.x || px.y >= dims.y) continue;
+                        uint pxMat = asuint(gbufMatTex.Load(int3(px, 0)).y);
+                        if ((pxMat & 8u) != 0u) continue;
+                        float pxD = depthTex.Load(int3(px, 0)).x;
+                        if (pxD <= 1e-6f) continue;
+                        float pxZ = cam8.x / max((cam8.y + 1.0f) - pxD, 1e-6f);
+                        if (abs(pxZ - linearZ) > linearZ * 0.025f + 0.05f) continue;
+                        float3 pxN = decode_oct24(gbufNormTex.Load(int3(px, 0)).xyz);
+                        if (dot(pxN, N) < 0.92f) continue;
+
+                        float3 curDiff = diffIsUint
+                            ? unpack_rgb9e5(outDiffU32[px])
+                            : read_uav_rgb(outDiff, px, packDiff);
+                        float curLuma = dot(max(curDiff, 0.0f), LUMA_W);
+                        float cap = max(curLuma * 1.65f, 0.22f);
+                        float3 cappedBounce = (outLuma > cap) ? (outBounce * (cap / outLuma)) : outBounce;
+                        float3 grounded = curDiff * creviceAo;
+                        float3 targetDiff = max(grounded, cappedBounce);
+                        float3 nextDiff = lerp(curDiff, targetDiff, blendW);
+                        if (diffIsUint) {
+                            outDiffU32[px] = pack_rgb9e5(nextDiff);
+                        } else {
+                            write_uav_rgb(outDiff, px, nextDiff, packDiff);
+                        }
+                    }
+                }
             }
         }
-        prevDist = dist;
-        dist *= 1.68f;
     }
 
-    if (!hit) return;
+    // ---- Phase A3: Ground Unoccluded Sky-Miss Glare on All Transparent Glass/Materials ----
+    // On No-RT, `CS_RayMiss` writes 100% unoccluded midday sky into `outSpecTrans` on cars,
+    // swung-open shop doors, indoor glass tables, and transparent footwear/accessories (where
+    // the opaque G-buffer behind the glass is often matte or marked interior `bit 0x08`).
+    // Bound `outSpecTrans` by real local diffuse lighting + 3D world-space voxel surroundings
+    // for BOTH outdoor and interior pixels so grazing-angle glass reflects its real environment
+    // instead of glowing solid white/grey sky.
+    if (centerValid && !skipSsr && hasTrans && linearZ < 65.0f) {
+        float vEnvFade = 0.0f;
+        float3 vEnv = camValid
+            ? sample_voxel_lpv(worldPos + N * 0.50f, camPos, preExp, vEnvFade)
+            : 0.0f;
+        float vEnvLuma = dot(vEnv, LUMA_W);
+        float distFadeTr = 1.0f - smoothstep(48.0f, 65.0f, linearZ);
 
-    float4 hitSample = prevSceneTex.SampleLevel(linClamp, hitUV, 0.0f);
-    if (hitSample.a <= 1e-6f) return;
+        [unroll]
+        for (uint qy = 0u; qy < 2u; ++qy) {
+            [unroll]
+            for (uint qx = 0u; qx < 2u; ++qx) {
+                uint2 px = basePix + uint2(qx, qy);
+                if (px.x >= dims.x || px.y >= dims.y) continue;
+                uint pxMat = asuint(gbufMatTex.Load(int3(px, 0)).y);
+                bool pxInterior = ((pxMat & 8u) != 0u);
 
-    float2 edge = min(hitUV, 1.0f - hitUV);
-    float edgeFade  = smoothstep(0.01f, 0.10f, min(edge.x, edge.y));
-    float roughFade = 1.0f - smoothstep(0.06f, 0.28f, rough4);
-    float dirFade   = smoothstep(-0.35f, 0.05f, rDotV);
-    float distFade  = 1.0f - smoothstep(16.0f, 38.0f, hitDist);
-    float ndotv     = saturate(dot(-viewDir, N));
-    float fTerm     = 1.0f - ndotv;
-    float fresnel   = lerp(0.50f, 0.85f, fTerm * fTerm);
-    float ssrConf   = edgeFade * roughFade * dirFade * distFade * fresnel;
-    if (ssrConf <= 0.01f) return;
+                float3 curTr = transIsUint
+                    ? unpack_rgb9e5(outSpecTransU32[px])
+                    : read_uav_rgb(outSpecTrans, px, packTrans);
+                curTr = (curTr == curTr) ? max(curTr, 0.0f) : 0.0f;
+                float trLuma = dot(curTr, LUMA_W);
+                float trFloor = pxInterior ? 0.04f : 0.10f;
+                if (trLuma <= trFloor) continue;
 
-    float3 ssrColor = max(hitSample.rgb, 0.0f);
-    float  hitLuma  = dot(ssrColor, LUMA_W);
+                float3 curDiff = hasDiff
+                    ? (diffIsUint ? unpack_rgb9e5(outDiffU32[px]) : read_uav_rgb(outDiff, px, packDiff))
+                    : vEnv;
+                float diffLuma = dot(max(curDiff, 0.0f), LUMA_W);
+                float envLuma  = max(diffLuma, vEnvLuma * 0.65f);
+                float trCap    = max(envLuma * (pxInterior ? 0.75f : 1.10f), trFloor);
+                if (trLuma <= trCap) continue;
 
-    // Bilateral 2x2 quad writeback (depth + normal + interior-bit + glossy roughness guarded).
+                float ex   = trLuma - trCap;
+                float soft = trCap + (ex * trCap * 0.30f) / (ex + trCap);
+                float3 toned = curTr * (soft / trLuma);
+                float shadeW = saturate(ex / max(trLuma, 0.20f)) * 0.72f * vEnvFade;
+                float3 envTint = max(vEnv * 0.65f, toned * 0.22f);
+                float3 nextTr = lerp(curTr, lerp(toned, envTint, shadeW), distFadeTr);
+                if (transIsUint) {
+                    outSpecTransU32[px] = pack_rgb9e5(nextTr);
+                } else {
+                    write_uav_rgb(outSpecTrans, px, nextTr, packTrans);
+                }
+            }
+        }
+    }
+
+    if (!wantSsr) return;
+
+    // ---- Phase B: Half-res SSR + 3D World-Space Voxel Off-Screen Reflections ----
+    // Uses the quad's glossiest valid pixel (`ssrPix`) and tight bilateral writeback
+    // so thin balcony railings and car rooflines never get skipped or bleed into 2x2 blocks.
+    float ssrLinearZ = cam8.x / max((cam8.y + 1.0f) - ssrDepth, 1e-6f);
+    if (ssrLinearZ > 90.0f || ssrLinearZ < 0.08f) return;
+    uint  ssrMatFlags  = asuint(gbufMatTex.Load(int3(ssrPix, 0)).y);
+    bool  ssrInterior  = ((ssrMatFlags & 8u) != 0u);
+    float2 ssrUv  = (float2(ssrPix) + 0.5f) * invFull;
+    float2 ssrNdc = float2(ssrUv.x * 2.0f - 1.0f, 1.0f - ssrUv.y * 2.0f);
+    float3 ssrRayDir = float3(
+        cam8.z * ssrNdc.x + cam8.w * ssrNdc.y + cam24.x,
+        cam24.y * ssrNdc.x + cam24.z * ssrNdc.y + cam24.w,
+        cam40.x * ssrNdc.x + cam40.y * ssrNdc.y + cam40.z);
+    float3 ssrPos      = ssrRayDir * ssrLinearZ;
+    float3 ssrViewDir  = normalize(ssrPos);
+    float3 ssrN        = decode_oct24(ssrNormNR.xyz);
+    float3 ssrWorldPos = ssrPos + camPos;
+
+    float3 R = reflect(ssrViewDir, ssrN);
+    float  rDotV = dot(R, ssrViewDir);
+
+    bool hit = false;
+    float2 hitUV = 0.0f;
+    float  hitDist = 0.0f;
+    bool   usedVoxelRefl = false;
+    float3 reflColor = 0.0f;
+    float  reflConf  = 0.0f;
+
+    if (rDotV > -0.25f) {
+        float3 rayOrigin = ssrPos + ssrN * (0.045f + 0.009f * ssrLinearZ);
+        float jitter = 0.80f + 0.40f * bayer4x4(id.xy);
+        float dist = 0.35f * jitter;
+        float prevDist = 0.0f;
+
+        [loop]
+        for (uint step = 0u; step < 10u; ++step) {
+            float3 samplePos = rayOrigin + R * dist;
+            float2 sUV;
+            float  rayRawD;
+            if (!project_prev(samplePos, sUV, rayRawD)) {
+                break;
+            }
+            float  sceneRawD  = prevSceneTex.SampleLevel(pointClamp, sUV, 0.0f).a;
+            if (sceneRawD > 1e-6f) {
+                float rayZ   = cam8.x / max((cam8.y + 1.0f) - rayRawD, 1e-6f);
+                float sceneZ = cam8.x / max((cam8.y + 1.0f) - sceneRawD, 1e-6f);
+                float dz     = rayZ - sceneZ;
+                float thick  = 0.20f + 0.11f * dist;
+                if (dz > 0.04f && dz < thick) {
+                    float lo = prevDist;
+                    float hi = dist;
+                    float2 bestUV = sUV;
+                    [unroll]
+                    for (uint bi = 0u; bi < 2u; ++bi) {
+                        float mid = 0.5f * (lo + hi);
+                        float2 mUV;
+                        float  mRawD;
+                        if (project_prev(rayOrigin + R * mid, mUV, mRawD)) {
+                            float mSceneD = prevSceneTex.SampleLevel(pointClamp, mUV, 0.0f).a;
+                            float mRayZ   = cam8.x / max((cam8.y + 1.0f) - mRawD, 1e-6f);
+                            float mSceneZ = cam8.x / max((cam8.y + 1.0f) - mSceneD, 1e-6f);
+                            if (mSceneD > 1e-6f && (mRayZ - mSceneZ) > 0.02f) {
+                                hi = mid;
+                                bestUV = mUV;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                    }
+                    hit = true;
+                    hitUV = bestUV;
+                    hitDist = hi;
+                    break;
+                }
+            }
+            prevDist = dist;
+            dist *= 1.70f;
+        }
+    }
+
+    float ndotv   = saturate(dot(-ssrViewDir, ssrN));
+    float fTerm   = 1.0f - ndotv;
+    float fresnel = lerp(0.55f, 0.90f, fTerm * fTerm);
+
+    if (hit && prevSceneTex.SampleLevel(pointClamp, hitUV, 0.0f).a > 1e-6f) {
+        float4 hitSample = prevSceneTex.SampleLevel(linClamp, hitUV, 0.0f);
+        float2 edge = min(hitUV, 1.0f - hitUV);
+        float edgeFade = smoothstep(0.01f, 0.10f, min(edge.x, edge.y));
+        float dirFade  = smoothstep(-0.25f, 0.15f, rDotV);
+        float distFade = 1.0f - smoothstep(18.0f, 40.0f, hitDist);
+        reflColor = max(hitSample.rgb, 0.0f);
+        reflConf  = edgeFade * dirFade * distFade * fresnel;
+    } else if (camValid && ssrRough < 0.30f && ssrLinearZ < 45.0f) {
+        // Off-screen / facing-camera reflection fallback (storefront glass, car doors/windows):
+        // sample real world-space street/sky/building/neon/parking-garage radiance from the LPV!
+        // Include dark voxel cells (parking garages) so unoccluded sky-miss is replaced, not kept.
+        float f0 = 0.0f, f1 = 0.0f;
+        float3 rNear = sample_voxel_lpv(ssrWorldPos + R * 3.2f, camPos, preExp, f0);
+        float3 rFar  = sample_voxel_lpv(ssrWorldPos + R * 8.0f, camPos, preExp, f1);
+        float3 vRefl = rNear * 0.45f + rFar * 0.55f;
+        float  horiz = 1.0f - smoothstep(0.10f, 0.55f, R.z);
+        float  vBoost = lerp(0.55f, 0.82f, horiz);
+        float  vConf = max(f0, f1) * fresnel * vBoost * (1.0f - smoothstep(0.04f, 0.30f, ssrRough));
+        if (vConf > 0.02f) {
+            reflColor = vRefl;
+            reflConf  = vConf;
+            usedVoxelRefl = true;
+        }
+    }
+
+    if (reflConf <= 0.01f) return;
+    float hitLuma = dot(reflColor, LUMA_W);
+
     [unroll]
     for (uint qy = 0u; qy < 2u; ++qy) {
         [unroll]
         for (uint qx = 0u; qx < 2u; ++qx) {
             uint2 px = basePix + uint2(qx, qy);
             if (px.x >= dims.x || px.y >= dims.y) continue;
-            uint pxRW = asuint(gbufRoughTex.Load(int3(px, 0)).x);
-            float pxRough = (float)(pxRW & 15u) * 0.0666666701f;
-            if (pxRough >= 0.28f) continue;
+            float4 pxNormNR = gbufNormTex.Load(int3(px, 0));
+            float  pxRough  = decode_mat_rough(pxNormNR.w);
+            if (pxRough >= (usedVoxelRefl ? 0.30f : 0.42f)) continue;
+            if (abs(pxRough - ssrRough) > 0.14f) continue;
             uint pxMat = asuint(gbufMatTex.Load(int3(px, 0)).y);
-            if (((pxMat & 8u) != 0u) != isInterior) continue;
+            if (((pxMat & 8u) != 0u) != ssrInterior) continue;
             float pxD = depthTex.Load(int3(px, 0)).x;
             if (pxD <= 1e-6f) continue;
             float pxZ = cam8.x / max((cam8.y + 1.0f) - pxD, 1e-6f);
-            if (abs(pxZ - linearZ) > linearZ * 0.06f + 0.14f) continue;
-            float3 pxN = decode_oct24(gbufNormTex.Load(int3(px, 0)).xyz);
-            if (dot(pxN, N) < 0.82f) continue;
+            if (abs(pxZ - ssrLinearZ) > ssrLinearZ * 0.025f + 0.06f) continue;
+            float3 pxN = decode_oct24(pxNormNR.xyz);
+            if (dot(pxN, ssrN) < 0.92f) continue;
 
             float3 curSpec  = outSpecAlways[px].xyz;
             float  specLuma = dot(max(curSpec, 0.0f), LUMA_W);
@@ -629,18 +1211,41 @@ void main(uint3 id : SV_DispatchThreadID) {
                 ? (diffIsUint ? unpack_rgb9e5(outDiffU32[px]) : read_uav_rgb(outDiff, px, packDiff))
                 : curSpec;
             float  diffLuma = dot(max(curDiff, 0.0f), LUMA_W);
-            // Exposure-match prevSceneTex (post-exposure HDR) to pre-exposure GI luminance so
-            // reflected buildings/trees/neon carry true color & contrast without blowing out.
-            float  targetCap  = max(max(specLuma * 1.75f, diffLuma * 1.90f), 0.06f);
-            float3 clampedHit = (hitLuma > targetCap) ? (ssrColor * (targetCap / max(hitLuma, 1e-5f))) : ssrColor;
-            float  alpha = ssrConf * (1.0f - smoothstep(0.06f, 0.28f, pxRough));
+            float  knee = max(max(specLuma * 2.40f, diffLuma * 2.50f), 0.45f);
+            float3 clampedHit = (hitLuma > knee)
+                ? (reflColor * ((knee + log2(1.0f + hitLuma - knee) * 0.65f) / max(hitLuma, 1e-5f)))
+                : reflColor;
+            float  alpha = usedVoxelRefl
+                ? reflConf
+                : (reflConf * (1.0f - smoothstep(0.06f, 0.42f, pxRough)));
+            if (usedVoxelRefl && !ssrInterior) {
+                float vertW = 1.0f - smoothstep(0.45f, 0.80f, abs(pxN.z));
+                float sCap = max(max(diffLuma * 1.45f, hitLuma * 1.35f), 0.14f);
+                if (vertW > 0.01f && specLuma > sCap) {
+                    float ex = specLuma - sCap;
+                    float soft = sCap + (ex * sCap * 0.40f) / (ex + sCap);
+                    curSpec *= lerp(1.0f, soft / specLuma, vertW);
+                }
+            }
             float3 blendedSpec = lerp(curSpec, clampedHit, alpha);
             outSpecAlways[px] = float4(blendedSpec, 0.0f);
             if (hasSpec2) {
-                write_uav_rgb(outSpec2, px, blendedSpec, packSpec2);
+                if (spec2IsUint) {
+                    float3 curS2 = unpack_rgb9e5(outSpec2U32[px]);
+                    outSpec2U32[px] = pack_rgb9e5(lerp(curS2, clampedHit, alpha));
+                } else {
+                    float3 curS2 = read_uav_rgb(outSpec2, px, packSpec2);
+                    write_uav_rgb(outSpec2, px, lerp(curS2, clampedHit, alpha), packSpec2);
+                }
             }
             if (hasTrans) {
-                write_uav_rgb(outSpecTrans, px, blendedSpec, packTrans);
+                if (transIsUint) {
+                    float3 curTr = unpack_rgb9e5(outSpecTransU32[px]);
+                    outSpecTransU32[px] = pack_rgb9e5(lerp(curTr, clampedHit, alpha));
+                } else {
+                    float3 curTr = read_uav_rgb(outSpecTrans, px, packTrans);
+                    write_uav_rgb(outSpecTrans, px, lerp(curTr, clampedHit, alpha), packTrans);
+                }
             }
         }
     }
@@ -650,12 +1255,23 @@ void main(uint3 id : SV_DispatchThreadID) {
 struct DownsamplePass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    ema_pso: ID3D12PipelineState,
     heap: ID3D12DescriptorHeap,
     step: u32,
 }
 
 struct ResolvePass {
+    // Voxel LPV passes (384 KB total VRAM: 3 x 32x32x16 RGBA16F + 1x1 R32G32B32A32_SINT).
+    shift_root: ID3D12RootSignature,
+    shift_pso: ID3D12PipelineState,
+    inject_root: ID3D12RootSignature,
+    inject_pso: ID3D12PipelineState,
+    prop_root: ID3D12RootSignature,
+    prop_pso: ID3D12PipelineState,
+    voxel_surf: ID3D12Resource,
+    voxel_prop_a: ID3D12Resource,
+    voxel_prop_b: ID3D12Resource,
+    cam_cell: ID3D12Resource,
+    // Final hybrid resolve pass.
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     dummy_u32: ID3D12Resource,
@@ -663,10 +1279,8 @@ struct ResolvePass {
 
 struct PrevScene {
     res: ID3D12Resource,
-    room_ema: ID3D12Resource,
     size: [u32; 2],
     valid: bool,
-    ema_init: bool,
 }
 
 struct State {
@@ -711,6 +1325,81 @@ fn compile_shader(src: &[u8], label: &str) -> Option<windows::Win32::Graphics::D
     blob
 }
 
+fn create_root_sig(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    label: &str,
+) -> Option<ID3D12RootSignature> {
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: samplers.as_ptr(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    let mut rs_blob = None;
+    let mut rs_err = None;
+    // SAFETY: valid root signature desc.
+    unsafe {
+        D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, Some(&mut rs_err))
+            .inspect_err(|e| tracing::warn!(%e, "{label}: serialize root signature failed"))
+            .ok()?;
+    }
+    let rs_blob = rs_blob?;
+    // SAFETY: serialized root signature blob.
+    unsafe {
+        device.CreateRootSignature(
+            0,
+            std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast(), rs_blob.GetBufferSize()),
+        )
+    }
+    .inspect_err(|e| tracing::warn!(%e, "{label}: CreateRootSignature failed"))
+    .ok()
+}
+
+fn create_compute_pso(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    blob: &windows::Win32::Graphics::Direct3D::ID3DBlob,
+    label: &str,
+) -> Option<ID3D12PipelineState> {
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: unsafe { blob.GetBufferPointer() },
+            BytecodeLength: unsafe { blob.GetBufferSize() },
+        },
+        NodeMask: 0,
+        CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+        Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+    };
+    // SAFETY: valid root signature and cs_5_0 bytecode.
+    let pso = unsafe { device.CreateComputePipelineState(&pso_desc) }
+        .inspect_err(|e| tracing::warn!(%e, "{label}: CreateComputePipelineState failed"))
+        .ok();
+    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+    pso
+}
+
+fn static_sampler(reg: u32, filter: D3D12_FILTER, addr: D3D12_TEXTURE_ADDRESS_MODE) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: filter,
+        AddressU: addr,
+        AddressV: addr,
+        AddressW: addr,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+        ShaderRegister: reg,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
 fn build_downsample() -> Option<DownsamplePass> {
     let device = &host()?.device;
     let blob = compile_shader(DOWNSAMPLE_HLSL, "no_rt_ssr(downsample)")?;
@@ -739,87 +1428,25 @@ fn build_downsample() -> Option<DownsamplePass> {
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
-                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                    NumDescriptorRanges: 1,
-                    pDescriptorRanges: &srv_range,
-                },
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &srv_range },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
-                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                    NumDescriptorRanges: 1,
-                    pDescriptorRanges: &uav_range,
-                },
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &uav_range },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
     ];
-    let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: params.len() as u32,
-        pParameters: params.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    let mut rs_blob = None;
-    let mut rs_err = None;
-    // SAFETY: valid root signature desc.
-    unsafe {
-        D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, Some(&mut rs_err))
-            .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr(downsample): serialize root signature failed"))
-            .ok()?;
-    }
-    let rs_blob = rs_blob?;
-    // SAFETY: serialized root signature blob.
-    let root: ID3D12RootSignature = unsafe {
-        device.CreateRootSignature(
-            0,
-            std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast(), rs_blob.GetBufferSize()),
-        )
-    }
-    .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr(downsample): CreateRootSignature failed"))
-    .ok()?;
+    let root = create_root_sig(device, &params, &[], "no_rt_ssr(downsample)")?;
+    let pso = create_compute_pso(device, &root, &blob, "no_rt_ssr(downsample)")?;
 
-    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: unsafe { blob.GetBufferPointer() },
-            BytecodeLength: unsafe { blob.GetBufferSize() },
-        },
-        NodeMask: 0,
-        CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
-        Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
-    };
-    // SAFETY: valid root signature and cs_5_0 bytecode.
-    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }
-        .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr(downsample): CreateComputePipelineState failed"))
-        .ok()?;
-    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
-
-    let ema_blob = compile_shader(EMA_HLSL, "no_rt_ssr(ema)")?;
-    let ema_pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: unsafe { ema_blob.GetBufferPointer() },
-            BytecodeLength: unsafe { ema_blob.GetBufferSize() },
-        },
-        NodeMask: 0,
-        CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
-        Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
-    };
-    // SAFETY: valid root signature and cs_5_0 bytecode for 1x1 room-bounce EMA pass.
-    let ema_pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&ema_pso_desc) }
-        .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr(ema): CreateComputePipelineState failed"))
-        .ok()?;
-    let _ = std::mem::ManuallyDrop::into_inner(ema_pso_desc.pRootSignature);
-
-    // 4-frame ring x 8 descriptors (downsample: 0..2, ema: 3..5) = 32 descriptors.
+    // 4-frame ring x 4 descriptors = 16 descriptors.
     let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 32,
+        NumDescriptors: 16,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         NodeMask: 0,
     };
@@ -829,12 +1456,12 @@ fn build_downsample() -> Option<DownsamplePass> {
         .ok()?;
     // SAFETY: valid heap type query.
     let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-    Some(DownsamplePass { root, pso, ema_pso, heap, step })
+    Some(DownsamplePass { root, pso, heap, step })
 }
 
 fn build_resolve() -> Option<ResolvePass> {
     let device = &host()?.device;
-    let blob = compile_shader(SSR_SSGI_HLSL, "no_rt_ssr(resolve)")?;
+
     let mk_range = |ty, reg| D3D12_DESCRIPTOR_RANGE {
         RangeType: ty,
         NumDescriptors: 1,
@@ -842,6 +1469,89 @@ fn build_resolve() -> Option<ResolvePass> {
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
     };
+    let tbl = |r: &D3D12_DESCRIPTOR_RANGE| D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: r },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let root_consts = |n| D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: n },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let root_cbv = |reg| D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: reg, RegisterSpace: 0 },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let root_srv = |reg| D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: reg, RegisterSpace: 0 },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+
+    // 1. VOXEL_SHIFT_HLSL root sig & PSO.
+    let shift_u0 = mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0);
+    let shift_u1 = mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1);
+    let shift_params = [root_consts(8), root_cbv(1), tbl(&shift_u0), tbl(&shift_u1)];
+    let shift_blob = compile_shader(VOXEL_SHIFT_HLSL, "no_rt_ssr(voxel_shift)")?;
+    let shift_root = create_root_sig(device, &shift_params, &[], "no_rt_ssr(voxel_shift)")?;
+    let shift_pso = create_compute_pso(device, &shift_root, &shift_blob, "no_rt_ssr(voxel_shift)")?;
+
+    // 2. VOXEL_INJECT_HLSL root sig & PSO.
+    let inj_srvs = [
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0),
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1),
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3),
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4),
+    ];
+    let inj_uavs = [
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0),
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1),
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2),
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3),
+    ];
+    let inj_samplers = [
+        static_sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        static_sampler(1, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+    ];
+    let inj_params = [
+        root_consts(8),
+        root_cbv(1),
+        root_srv(5),
+        root_srv(7),
+        tbl(&inj_srvs[0]),
+        tbl(&inj_srvs[1]),
+        tbl(&inj_srvs[2]),
+        tbl(&inj_srvs[3]),
+        tbl(&inj_uavs[0]),
+        tbl(&inj_uavs[1]),
+        tbl(&inj_uavs[2]),
+        tbl(&inj_uavs[3]),
+    ];
+    let inject_blob = compile_shader(VOXEL_INJECT_HLSL, "no_rt_ssr(voxel_inject)")?;
+    let inject_root = create_root_sig(device, &inj_params, &inj_samplers, "no_rt_ssr(voxel_inject)")?;
+    let inject_pso = create_compute_pso(device, &inject_root, &inject_blob, "no_rt_ssr(voxel_inject)")?;
+
+    // 3. VOXEL_PROPAGATE_HLSL root sig & PSO.
+    let prop_t0 = mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0);
+    let prop_t1 = mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1);
+    let prop_u0 = mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0);
+    let prop_params = [root_consts(8), root_cbv(1), tbl(&prop_t0), tbl(&prop_t1), tbl(&prop_u0)];
+    let prop_blob = compile_shader(VOXEL_PROPAGATE_HLSL, "no_rt_ssr(voxel_prop)")?;
+    let prop_root = create_root_sig(device, &prop_params, &[], "no_rt_ssr(voxel_prop)")?;
+    let prop_pso = create_compute_pso(device, &prop_root, &prop_blob, "no_rt_ssr(voxel_prop)")?;
+
+    // 4. SSR_SSGI_HLSL root sig & PSO.
+    let blob = compile_shader(SSR_SSGI_HLSL, "no_rt_ssr(resolve)")?;
     let srvs = [
         mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0),
         mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1),
@@ -856,36 +1566,13 @@ fn build_resolve() -> Option<ResolvePass> {
         mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2),
         mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3),
         mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4),
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 5),
+        mk_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 6),
     ];
-    let tbl = |r: &D3D12_DESCRIPTOR_RANGE| D3D12_ROOT_PARAMETER {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-        Anonymous: D3D12_ROOT_PARAMETER_0 {
-            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: r },
-        },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
     let params = [
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 8 },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 5, RegisterSpace: 0 },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
+        root_consts(8),
+        root_cbv(1),
+        root_srv(5),
         tbl(&srvs[0]),
         tbl(&srvs[1]),
         tbl(&srvs[2]),
@@ -897,63 +1584,17 @@ fn build_resolve() -> Option<ResolvePass> {
         tbl(&uavs[3]),
         tbl(&uavs[4]),
         tbl(&srvs[5]),
+        tbl(&uavs[5]),
+        tbl(&uavs[6]),
+        root_srv(7),
     ];
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
-        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        MipLODBias: 0.0,
-        MaxAnisotropy: 1,
-        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
-        BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
-        MinLOD: 0.0,
-        MaxLOD: f32::MAX,
-        ShaderRegister: 0,
-        RegisterSpace: 0,
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
-    let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: params.len() as u32,
-        pParameters: params.as_ptr(),
-        NumStaticSamplers: 1,
-        pStaticSamplers: &sampler,
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    let mut rs_blob = None;
-    let mut rs_err = None;
-    // SAFETY: valid root signature desc.
-    unsafe {
-        D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, Some(&mut rs_err))
-            .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr(resolve): serialize root signature failed"))
-            .ok()?;
-    }
-    let rs_blob = rs_blob?;
-    // SAFETY: serialized root signature blob.
-    let root: ID3D12RootSignature = unsafe {
-        device.CreateRootSignature(
-            0,
-            std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast(), rs_blob.GetBufferSize()),
-        )
-    }
-    .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr(resolve): CreateRootSignature failed"))
-    .ok()?;
-
-    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: unsafe { blob.GetBufferPointer() },
-            BytecodeLength: unsafe { blob.GetBufferSize() },
-        },
-        NodeMask: 0,
-        CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
-        Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
-    };
-    // SAFETY: valid root signature and cs_5_0 bytecode.
-    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }
-        .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr(resolve): CreateComputePipelineState failed"))
-        .ok()?;
-    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+    let samplers = [
+        static_sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        static_sampler(1, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        static_sampler(2, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+    ];
+    let root = create_root_sig(device, &params, &samplers, "no_rt_ssr(resolve)")?;
+    let pso = create_compute_pso(device, &root, &blob, "no_rt_ssr(resolve)")?;
 
     let heap_props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -962,40 +1603,83 @@ fn build_resolve() -> Option<ResolvePass> {
         CreationNodeMask: 0,
         VisibleNodeMask: 0,
     };
-    let dummy_desc = D3D12_RESOURCE_DESC {
+    let mk_res = |desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, tag: &str| -> Option<ID3D12Resource> {
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: valid committed resource desc on live host device.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut out)
+                .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr({tag}): CreateCommittedResource failed"))
+                .ok()?;
+        }
+        out
+    };
+    let tex3d_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        Alignment: 0,
+        Width: u64::from(VOXEL_W),
+        Height: VOXEL_H,
+        DepthOrArraySize: VOXEL_D as u16,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let voxel_surf = mk_res(&tex3d_desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "voxel_surf")?;
+    let voxel_prop_a = mk_res(&tex3d_desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "voxel_prop_a")?;
+    let voxel_prop_b = mk_res(&tex3d_desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "voxel_prop_b")?;
+
+    let cam_cell_desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Alignment: 0,
         Width: 1,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: DXGI_FORMAT_R32G32B32A32_SINT,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
-    let mut dummy_u32: Option<ID3D12Resource> = None;
-    // SAFETY: valid 1x1 R32_UINT dummy UAV texture on live host device.
-    unsafe {
-        device
-            .CreateCommittedResource(
-                &heap_props,
-                D3D12_HEAP_FLAG_NONE,
-                &dummy_desc,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                None,
-                &mut dummy_u32,
-            )
-            .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr(resolve): CreateCommittedResource(dummy_u32) failed"))
-            .ok()?;
-    }
-    let dummy_u32 = dummy_u32?;
-    Some(ResolvePass { root, pso, dummy_u32 })
+    let cam_cell = mk_res(&cam_cell_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "cam_cell")?;
+
+    let dummy_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_UINT, ..cam_cell_desc };
+    let dummy_u32 = mk_res(&dummy_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "dummy_u32")?;
+
+    Some(ResolvePass {
+        shift_root,
+        shift_pso,
+        inject_root,
+        inject_pso,
+        prop_root,
+        prop_pso,
+        voxel_surf,
+        voxel_prop_a,
+        voxel_prop_b,
+        cam_cell,
+        root,
+        pso,
+        dummy_u32,
+    })
 }
 
 /// Returns the 1x1 `R32_UINT` dummy UAV resource used when `outDiff` is bound as float4.
 pub(crate) fn dummy_u32_resource() -> Option<ID3D12Resource> {
     resolve_pass().map(|p| p.dummy_u32.clone())
+}
+
+/// Returns the 3D Voxel LPV resources (`voxel_surf`, `voxel_prop_a`, `voxel_prop_b`, `cam_cell`)
+/// so `draw::apply_no_rt_ssr` can create transient descriptors on the already-bound heap.
+pub(crate) fn voxel_resources() -> Option<(ID3D12Resource, ID3D12Resource, ID3D12Resource, ID3D12Resource)> {
+    resolve_pass().map(|p| {
+        (
+            p.voxel_surf.clone(),
+            p.voxel_prop_a.clone(),
+            p.voxel_prop_b.clone(),
+            p.cam_cell.clone(),
+        )
+    })
 }
 
 fn downsample_pass() -> Option<&'static DownsamplePass> {
@@ -1008,14 +1692,12 @@ fn resolve_pass() -> Option<&'static ResolvePass> {
     PASS.get_or_init(build_resolve).as_ref()
 }
 
-fn ensure_prev_scene(device: &ID3D12Device, w: u32, h: u32) -> Option<(ID3D12Resource, ID3D12Resource, bool)> {
+fn ensure_prev_scene(device: &ID3D12Device, w: u32, h: u32) -> Option<ID3D12Resource> {
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = &mut guard.prev
+    if let Some(p) = &guard.prev
         && p.size == [w, h]
     {
-        let reset = !p.ema_init;
-        p.ema_init = true;
-        return Some((p.res.clone(), p.room_ema.clone(), reset));
+        return Some(p.res.clone());
     }
     let heap_props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -1052,42 +1734,18 @@ fn ensure_prev_scene(device: &ID3D12Device, w: u32, h: u32) -> Option<(ID3D12Res
             .ok()?;
     }
     let res = res?;
-    let ema_desc = D3D12_RESOURCE_DESC { Width: 1, Height: 1, ..desc };
-    let mut room_ema: Option<ID3D12Resource> = None;
-    // SAFETY: valid 1x1 RGBA16F texture2D desc on live host device (8 bytes VRAM).
-    unsafe {
-        device
-            .CreateCommittedResource(
-                &heap_props,
-                D3D12_HEAP_FLAG_NONE,
-                &ema_desc,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                None,
-                &mut room_ema,
-            )
-            .inspect_err(|e| tracing::warn!(%e, "no_rt_ssr: CreateCommittedResource(room_ema) failed"))
-            .ok()?;
-    }
-    let room_ema = room_ema?;
-    guard.prev = Some(PrevScene {
-        res: res.clone(),
-        room_ema: room_ema.clone(),
-        size: [w, h],
-        valid: false,
-        ema_init: true,
-    });
-    Some((res, room_ema, true))
+    guard.prev = Some(PrevScene { res: res.clone(), size: [w, h], valid: false });
+    Some(res)
 }
 
-/// Returns the captured previous-frame HDR color+depth texture and 1x1 room-bounce EMA once at
-/// least one frame has been captured.
-pub(crate) fn prev_scene_resource() -> Option<(ID3D12Resource, [u32; 2], ID3D12Resource)> {
+/// Returns the captured previous-frame HDR color+depth texture once at least one frame has been captured.
+pub(crate) fn prev_scene_resource() -> Option<(ID3D12Resource, [u32; 2])> {
     let guard = state().lock().unwrap_or_else(|e| e.into_inner());
     let p = guard.prev.as_ref()?;
     if !p.valid {
         return None;
     }
-    Some((p.res.clone(), p.size, p.room_ema.clone()))
+    Some((p.res.clone(), p.size))
 }
 
 /// Captures a 2x2 pre-filtered half-res copy of the title's pre-upscaled HDR scene color and
@@ -1124,14 +1782,13 @@ pub(crate) fn capture_prev_frame(
     };
     let src_w = (c_desc.Width as u32).min(d_desc.Width as u32).min(render[0]);
     let src_h = c_desc.Height.min(d_desc.Height).min(render[1]);
-    let div = if crate::cardmem::six_gib_budget() { 4 } else { 2 };
-    let dst_w = (src_w / div).max(1);
-    let dst_h = (src_h / div).max(1);
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
 
-    let Some((prev_res, room_ema, ema_reset)) = ensure_prev_scene(&h.device, dst_w, dst_h) else { return };
+    let Some(prev_res) = ensure_prev_scene(&h.device, dst_w, dst_h) else { return };
 
     static RING: AtomicU32 = AtomicU32::new(0);
-    let slot_base = (RING.fetch_add(1, Ordering::Relaxed) & 3) * 8;
+    let slot_base = (RING.fetch_add(1, Ordering::Relaxed) & 3) * 4;
     let cpu0 = unsafe { p.heap.GetCPUDescriptorHandleForHeapStart() };
     let gpu0 = unsafe { p.heap.GetGPUDescriptorHandleForHeapStart() };
     let cpu_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + (slot_base + i) as usize * p.step as usize };
@@ -1163,9 +1820,6 @@ pub(crate) fn capture_prev_frame(
         h.device.CreateShaderResourceView(color_res, Some(&mk_srv(c_fmt)), cpu_at(0));
         h.device.CreateShaderResourceView(depth_res, Some(&mk_srv(d_fmt)), cpu_at(1));
         h.device.CreateUnorderedAccessView(&prev_res, None, Some(&uav_desc), cpu_at(2));
-        h.device.CreateShaderResourceView(&prev_res, Some(&mk_srv(DXGI_FORMAT_R16G16B16A16_FLOAT)), cpu_at(3));
-        h.device.CreateShaderResourceView(&prev_res, Some(&mk_srv(DXGI_FORMAT_R16G16B16A16_FLOAT)), cpu_at(4));
-        h.device.CreateUnorderedAccessView(&room_ema, None, Some(&uav_desc), cpu_at(5));
 
         let to_uav = crate::host::transition(
             &prev_res,
@@ -1188,30 +1842,10 @@ pub(crate) fn capture_prev_frame(
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         );
-        let ema_to_uav = crate::host::transition(
-            &room_ema,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        );
-        list.list.ResourceBarrier(&[to_srv, ema_to_uav]);
-
-        let ema_dims = [dst_w, dst_h, u32::from(ema_reset), 0];
-        list.list.SetPipelineState(&p.ema_pso);
-        list.list.SetComputeRoot32BitConstants(0, 4, ema_dims.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, gpu_at(3));
-        list.list.SetComputeRootDescriptorTable(2, gpu_at(5));
-        list.list.Dispatch(1, 1, 1);
-
-        let ema_to_srv = crate::host::transition(
-            &room_ema,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        );
-        list.list.ResourceBarrier(&[ema_to_srv]);
+        list.list.ResourceBarrier(&[to_srv]);
     }
 
     list.keep(&prev_res);
-    list.keep(&room_ema);
     {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ps) = &mut guard.prev {
@@ -1230,25 +1864,41 @@ pub(crate) struct ResolveViews {
     pub(crate) prev_size: [u32; 2],
     pub(crate) cam_buf_gpu: u64,
     pub(crate) cam_bias_bytes: u32,
+    pub(crate) exp_buf_gpu: u64,
+    pub(crate) exp_bias_bytes: u32,
     pub(crate) prev_vp_cbv_gpu: u64,
     pub(crate) depth_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) norm_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) rough_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) mat_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) prev_scene_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
-    pub(crate) room_ema_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) voxel_surf_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) voxel_surf_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) voxel_prop_a_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) voxel_prop_a_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) voxel_prop_b_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) voxel_prop_b_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) cam_cell_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) spec_always_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) spec2_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) spec2_u32_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) spec_trans_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) spec_trans_u32_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) diff_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) diff_u32_uav: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) flags: u32,
 }
 
-/// Runs the unified half-res SSR + SSGI-Lite pass right after `34fb51b8a0312e82` finishes.
-/// Returns `true` when compute state on `list` was replaced.
+/// Runs the 3D World-Space Voxel LPV-GI update + unified half-res SSR/SSGI pass right after
+/// `34fb51b8a0312e82` finishes. Returns `true` when compute state on `list` was replaced.
 pub(crate) fn apply(list: &HostList, v: &ResolveViews) -> bool {
-    if !on() || v.full_size[0] < 64 || v.full_size[1] < 64 || v.cam_buf_gpu == 0 || v.prev_vp_cbv_gpu == 0 {
+    if !on()
+        || v.full_size[0] < 64
+        || v.full_size[1] < 64
+        || v.cam_buf_gpu == 0
+        || v.exp_buf_gpu == 0
+        || v.prev_vp_cbv_gpu == 0
+    {
         return false;
     }
     let Some(p) = resolve_pass() else { return false };
@@ -1258,21 +1908,124 @@ pub(crate) fn apply(list: &HostList, v: &ResolveViews) -> bool {
         tracing::info!(
             full_size = ?v.full_size,
             prev_size = ?v.prev_size,
+            voxel = ?[VOXEL_W, VOXEL_H, VOXEL_D],
             flags = format_args!("{:#x}", v.flags),
-            "no_rt_ssr: half-res Screen-Space Reflections + SSGI-Lite active on 34fb51b8"
+            "no_rt_ssr: World-Space 3D Voxel LPV-GI + Hybrid SSGI/SSR active on 34fb51b8"
         );
     }
 
     static FRAME: AtomicU32 = AtomicU32::new(0);
     let frame_idx = FRAME.fetch_add(1, Ordering::Relaxed);
-    let flags = v.flags | if crate::cardmem::six_gib_budget() { 64 } else { 0 };
-    let consts = [v.full_size[0], v.full_size[1], v.prev_size[0], v.prev_size[1], v.cam_bias_bytes, flags, frame_idx, 0];
+    let consts = [
+        v.full_size[0],
+        v.full_size[1],
+        v.prev_size[0],
+        v.prev_size[1],
+        v.cam_bias_bytes,
+        v.flags,
+        frame_idx,
+        v.exp_bias_bytes,
+    ];
     let half_w = v.full_size[0].div_ceil(2);
     let half_h = v.full_size[1].div_ceil(2);
+    let srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let uav_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
     crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
     // SAFETY: open command list; title's shader-visible descriptor heap is already bound.
     unsafe {
+        // 1. Toroidal cell-shift clear + gentle temporal decay on voxel_surf.
+        list.list.ResourceBarrier(&[crate::host::transition(&p.voxel_surf, srv_state, uav_state)]);
+        list.list.SetComputeRootSignature(&p.shift_root);
+        list.list.SetPipelineState(&p.shift_pso);
+        list.list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
+        list.list.SetComputeRootConstantBufferView(1, v.prev_vp_cbv_gpu);
+        list.list.SetComputeRootDescriptorTable(2, v.voxel_surf_uav);
+        list.list.SetComputeRootDescriptorTable(3, v.cam_cell_uav);
+        list.list.Dispatch(VOXEL_W / 8, VOXEL_H / 8, VOXEL_D / 4);
+
+        let uav_barrier = |res: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::transmute_copy(res),
+                }),
+            },
+        };
+        list.list.ResourceBarrier(&[uav_barrier(&p.voxel_surf)]);
+
+        // 2. Sparse 64x40 jittered world-space radiance injection into voxel_surf.
+        list.list.SetComputeRootSignature(&p.inject_root);
+        list.list.SetPipelineState(&p.inject_pso);
+        list.list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
+        list.list.SetComputeRootConstantBufferView(1, v.prev_vp_cbv_gpu);
+        list.list.SetComputeRootShaderResourceView(2, v.cam_buf_gpu);
+        list.list.SetComputeRootShaderResourceView(3, v.exp_buf_gpu);
+        list.list.SetComputeRootDescriptorTable(4, v.depth_srv);
+        list.list.SetComputeRootDescriptorTable(5, v.norm_srv);
+        list.list.SetComputeRootDescriptorTable(6, v.mat_srv);
+        list.list.SetComputeRootDescriptorTable(7, v.prev_scene_srv);
+        list.list.SetComputeRootDescriptorTable(8, v.voxel_surf_uav);
+        list.list.SetComputeRootDescriptorTable(9, v.diff_uav);
+        list.list.SetComputeRootDescriptorTable(10, v.diff_u32_uav);
+        list.list.SetComputeRootDescriptorTable(11, v.cam_cell_uav);
+        list.list.Dispatch(8, 5, 1);
+
+        // 3. 3-hop wall-aware 3D Light Propagation Volume diffusion (surf -> propA -> propB -> propA).
+        list.list.ResourceBarrier(&[
+            crate::host::transition(&p.voxel_surf, uav_state, srv_state),
+            crate::host::transition(&p.voxel_prop_a, srv_state, uav_state),
+        ]);
+        list.list.SetComputeRootSignature(&p.prop_root);
+        list.list.SetPipelineState(&p.prop_pso);
+        list.list.SetComputeRootConstantBufferView(1, v.prev_vp_cbv_gpu);
+        list.list.SetComputeRootDescriptorTable(3, v.voxel_surf_srv);
+
+        // Hop 0: voxel_surf -> voxel_prop_a
+        let p0 = [0u32, 0, 0, 0, 0, 0, 0, 0];
+        list.list.SetComputeRoot32BitConstants(0, 8, p0.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(2, v.voxel_surf_srv);
+        list.list.SetComputeRootDescriptorTable(4, v.voxel_prop_a_uav);
+        list.list.Dispatch(VOXEL_W / 8, VOXEL_H / 8, VOXEL_D / 4);
+
+        // Hop 1: voxel_prop_a -> voxel_prop_b
+        list.list.ResourceBarrier(&[
+            crate::host::transition(&p.voxel_prop_a, uav_state, srv_state),
+            crate::host::transition(&p.voxel_prop_b, srv_state, uav_state),
+        ]);
+        let p1 = [1u32, 0, 0, 0, 0, 0, 0, 0];
+        list.list.SetComputeRoot32BitConstants(0, 8, p1.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(2, v.voxel_prop_a_srv);
+        list.list.SetComputeRootDescriptorTable(4, v.voxel_prop_b_uav);
+        list.list.Dispatch(VOXEL_W / 8, VOXEL_H / 8, VOXEL_D / 4);
+
+        // Hop 2: voxel_prop_b -> voxel_prop_a
+        list.list.ResourceBarrier(&[
+            crate::host::transition(&p.voxel_prop_b, uav_state, srv_state),
+            crate::host::transition(&p.voxel_prop_a, srv_state, uav_state),
+        ]);
+        let p2 = [2u32, 0, 0, 0, 0, 0, 0, 0];
+        list.list.SetComputeRoot32BitConstants(0, 8, p2.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(2, v.voxel_prop_b_srv);
+        list.list.SetComputeRootDescriptorTable(4, v.voxel_prop_a_uav);
+        list.list.Dispatch(VOXEL_W / 8, VOXEL_H / 8, VOXEL_D / 4);
+
+        // Hop 3: voxel_prop_a -> voxel_prop_b (4 hops total = ~6 m aperture/lamp reach)
+        list.list.ResourceBarrier(&[
+            crate::host::transition(&p.voxel_prop_a, uav_state, srv_state),
+            crate::host::transition(&p.voxel_prop_b, srv_state, uav_state),
+        ]);
+        let p3 = [3u32, 0, 0, 0, 0, 0, 0, 0];
+        list.list.SetComputeRoot32BitConstants(0, 8, p3.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(2, v.voxel_prop_a_srv);
+        list.list.SetComputeRootDescriptorTable(4, v.voxel_prop_b_uav);
+        list.list.Dispatch(VOXEL_W / 8, VOXEL_H / 8, VOXEL_D / 4);
+
+        // Return voxel_prop_b to resting SRV state before final gather.
+        list.list.ResourceBarrier(&[crate::host::transition(&p.voxel_prop_b, uav_state, srv_state)]);
+
+        // 4. Unified half-res Hybrid Indoor Voxel+SSGI, Outdoor Sun-Bounce+Crevice, and SSR+Voxel Refl.
         list.list.SetComputeRootSignature(&p.root);
         list.list.SetPipelineState(&p.pso);
         list.list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
@@ -1288,9 +2041,16 @@ pub(crate) fn apply(list: &HostList, v: &ResolveViews) -> bool {
         list.list.SetComputeRootDescriptorTable(10, v.spec_trans_uav);
         list.list.SetComputeRootDescriptorTable(11, v.diff_uav);
         list.list.SetComputeRootDescriptorTable(12, v.diff_u32_uav);
-        list.list.SetComputeRootDescriptorTable(13, v.room_ema_srv);
+        list.list.SetComputeRootDescriptorTable(13, v.voxel_prop_b_srv);
+        list.list.SetComputeRootDescriptorTable(14, v.spec2_u32_uav);
+        list.list.SetComputeRootDescriptorTable(15, v.spec_trans_u32_uav);
+        list.list.SetComputeRootShaderResourceView(16, v.exp_buf_gpu);
         list.list.Dispatch(half_w.div_ceil(8), half_h.div_ceil(8), 1);
     }
+    list.keep(&p.voxel_surf);
+    list.keep(&p.voxel_prop_a);
+    list.keep(&p.voxel_prop_b);
+    list.keep(&p.cam_cell);
     crate::barriers::wait(list, crate::barriers::Wait::ComputeUav);
     true
 }
@@ -1356,8 +2116,12 @@ mod tests {
     fn hlsl_compute_shaders_compile_cleanly_with_d3dcompile() {
         let down = compile_shader(DOWNSAMPLE_HLSL, "test(downsample)");
         assert!(down.is_some(), "DOWNSAMPLE_HLSL failed to compile with cs_5_0");
-        let ema = compile_shader(EMA_HLSL, "test(ema)");
-        assert!(ema.is_some(), "EMA_HLSL failed to compile with cs_5_0");
+        let shift = compile_shader(VOXEL_SHIFT_HLSL, "test(voxel_shift)");
+        assert!(shift.is_some(), "VOXEL_SHIFT_HLSL failed to compile with cs_5_0");
+        let inject = compile_shader(VOXEL_INJECT_HLSL, "test(voxel_inject)");
+        assert!(inject.is_some(), "VOXEL_INJECT_HLSL failed to compile with cs_5_0");
+        let prop = compile_shader(VOXEL_PROPAGATE_HLSL, "test(voxel_prop)");
+        assert!(prop.is_some(), "VOXEL_PROPAGATE_HLSL failed to compile with cs_5_0");
         let resolve = compile_shader(SSR_SSGI_HLSL, "test(resolve)");
         assert!(resolve.is_some(), "SSR_SSGI_HLSL failed to compile with cs_5_0");
     }

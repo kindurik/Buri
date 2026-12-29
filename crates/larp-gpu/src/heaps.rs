@@ -88,10 +88,11 @@ const SIX_GIB_CARD: u64 = 7 << 30;
 
 fn geometry_heap_size(tight: bool, six_gib: bool) -> u64 {
     if six_gib {
-        // 1 chunk (4 MiB) per heap on <= 6 GiB cards: zero internal fragmentation,
-        // so every unmapped geometry chunk returns its 4 MiB heap immediately
-        // instead of stranding 4-12 MiB per 16 MiB heap (matches FIXED_TILE_HEAP #5692).
-        GEOMETRY_CHUNK
+        // 1 chunk (1 MiB) per heap on <= 6 GiB cards: zero internal fragmentation,
+        // so every unmapped geometry chunk returns its 1 MiB heap immediately
+        // instead of stranding 1-3 MiB per 4 MiB heap (reclaims ~200-273 MB of
+        // `free_in_layer_heaps_mb`).
+        crate::pieces::CHUNK_SIX_GIB
     } else {
         GEOMETRY_CHUNK * if tight { 4 } else { 8 }
     }
@@ -1027,12 +1028,13 @@ mod tests {
         use crate::hostmem::Pool::Geometry;
         let kind = fixed_kind(Kind::Card, Geometry, 4 << 20);
         assert_eq!(kind, Kind::CardGeometryTiles);
+        assert_eq!(fixed_kind(Kind::Card, Geometry, crate::pieces::CHUNK_SIX_GIB), Kind::CardGeometryTiles);
         assert!(CARD_KINDS.contains(&kind));
         assert!(matches!(kind.place(), crate::hostmem::Place::Card));
-        assert_eq!(geometry_heap_size(true, true), 4 << 20);
+        assert_eq!(geometry_heap_size(true, true), 1 << 20);
         assert_eq!(geometry_heap_size(true, false), 16 << 20);
         assert_eq!(geometry_heap_size(false, false), 32 << 20);
-        assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, || true, Some(HEAP)), 4 << 20);
+        assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, || true, Some(HEAP)), 1 << 20);
         assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, || false, Some(HEAP)), 16 << 20);
         assert_eq!(selected_heap_size(kind, || HEAP, || false, Some(SMALL_CARD_HEAP)), 32 << 20);
         assert_eq!(fixed_kind(Kind::Upload, Geometry, 4 << 20), Kind::Upload);
@@ -1331,7 +1333,10 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
         Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
             Kind::CardTilesFixed
         }
-        Kind::Card if matches!(pool, crate::hostmem::Pool::Geometry) && len == GEOMETRY_CHUNK => {
+        Kind::Card
+            if matches!(pool, crate::hostmem::Pool::Geometry)
+                && (len == GEOMETRY_CHUNK || len == crate::pieces::CHUNK_SIX_GIB) =>
+        {
             Kind::CardGeometryTiles
         }
         kind => kind,

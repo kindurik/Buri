@@ -203,17 +203,68 @@ const MOST_OBJECTS: usize = 16_384;
 const MOST_BYTES: u64 = 64 << 20;
 const SLICE: usize = 256;
 
-pub(crate) struct Reaped {
-    resource: ID3D12Resource,
+pub(crate) struct Reaped<R = ID3D12Resource> {
+    #[allow(dead_code)]
+    resource: R,
     bytes: u64,
 }
 // SAFETY: D3D12 resources are free-threaded. The worker drops these references.
 unsafe impl Send for Reaped {}
 
-struct Backlog {
-    pending: VecDeque<Reaped>,
+struct Backlog<R = ID3D12Resource> {
+    pending: VecDeque<Reaped<R>>,
     objects: usize,
     bytes: u64,
+}
+
+impl<R> Backlog<R> {
+    // Keep rejected resources in the caller's allocation for release
+    // after unlocking. A later, smaller resource may still fit.
+    fn enqueue(&mut self, items: &mut Vec<Reaped<R>>) {
+        let room = MOST_OBJECTS - self.objects;
+        let mut admit = |item: &Reaped<R>| {
+            if item.bytes > MOST_BYTES - self.bytes {
+                return false;
+            }
+            self.bytes += item.bytes;
+            true
+        };
+        // Move the fitting prefix in bulk, including the common all-fit case.
+        let n = items.iter().take(room).take_while(|item| admit(item)).count();
+        if n != 0 {
+            self.objects += n;
+            self.pending.extend(items.drain(..n));
+        }
+        if items.is_empty() || n == room {
+            return;
+        }
+        for item in items.extract_if(.., |item| admit(item)).take(room - n) {
+            self.objects += 1;
+            self.pending.push_back(item);
+        }
+    }
+}
+
+#[test]
+fn reaper_preserves_overflow_and_counts_in_flight_releases() {
+    let mut backlog = Backlog {
+        pending: VecDeque::new(),
+        objects: MOST_OBJECTS - 3,
+        bytes: MOST_BYTES - 4,
+    };
+    let mut items = vec![1, 7, 3, 8, 1, 0, 2, 0]
+        .into_iter()
+        .map(|bytes| Reaped { resource: (), bytes })
+        .collect::<Vec<_>>();
+    let storage = items.as_ptr();
+    backlog.enqueue(&mut items);
+    assert_eq!(backlog.pending.iter().map(|r| r.bytes).collect::<Vec<_>>(), [1, 3, 0]);
+    assert_eq!(items.iter().map(|r| r.bytes).collect::<Vec<_>>(), [7, 8, 1, 2, 0]);
+    assert_eq!(items.as_ptr(), storage);
+    assert_eq!((backlog.objects, backlog.bytes), (MOST_OBJECTS, MOST_BYTES));
+    backlog.enqueue(&mut items);
+    assert_eq!(items.len(), 5);
+    assert_eq!(backlog.pending.len(), 3);
 }
 
 static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
@@ -271,7 +322,7 @@ fn reaper() {
 
 /// Drop fence-complete resources on the worker whenever its backlog has
 /// room. A full backlog or unavailable worker falls back to dropping here.
-pub(crate) fn reap(items: Vec<Reaped>) {
+pub(crate) fn reap(mut items: Vec<Reaped>) {
     static STARTED: OnceLock<bool> = OnceLock::new();
     if !*STARTED.get_or_init(|| {
         std::thread::Builder::new()
@@ -284,21 +335,12 @@ pub(crate) fn reap(items: Vec<Reaped>) {
     }) {
         return;
     }
-    let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
-    for item in items {
-        if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
-            overflow.push(item);
-            continue;
-        }
-        backlog.objects += 1;
-        backlog.bytes += item.bytes;
-        backlog.pending.push_back(item);
-    }
+    backlog.enqueue(&mut items);
     let wake = !backlog.pending.is_empty();
     drop(backlog);
     if wake {
         WAKE.notify_one();
     }
-    drop(overflow);
+    drop(items);
 }

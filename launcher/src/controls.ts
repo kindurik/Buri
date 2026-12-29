@@ -286,6 +286,24 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'colourFilter',
+    label: 'Natural-Light Colour Filter',
+    description: 'Balances flat daylight and boosts vibrance strictly on the 3D world plane before HUD (SDR & HDR10, ~0 ms cost).',
+    control: 'toggle',
+  },
+  {
+    key: 'mipBiasAuto',
+    label: 'Auto-Soft Texture Mip Bias',
+    description: 'Automatically applies log2(render/display) negative mip bias when upscaling to keep roads and world textures sharp.',
+    control: 'toggle',
+  },
+  {
+    key: 'nvPsoLean',
+    label: 'NVIDIA Lean PSO Preload',
+    description: 'Caps startup PSO preload (6,000 drawn) and defers no-depth PSOs to save ~300 MB of driver VRAM on 6 GB NVIDIA cards.',
+    control: 'toggle',
+  },
+  {
     key: 'nvExactQuads',
     label: 'Selective shader preload (NVIDIA)',
     description: 'Only preload fade variants used in past sessions. This may speed up startup, but new effects may briefly stutter. Has no effect when compiling on demand.',
@@ -329,9 +347,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'mipBias',
     label: 'Texture Mip Bias',
-    description: "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.",
+    description: 'Manual numeric override (-0.5 to -1.5). Leave blank to follow Auto-Soft Texture Mip Bias.',
     control: 'decimal',
-    placeholder: 'Default (off)',
+    placeholder: 'Auto-Soft',
   },
   {
     key: 'streamBudget',
@@ -612,6 +630,7 @@ export const advancedEngineFields: string[] = [
   'asyncCompute',
   'prepareMode',
   'lazyPipelines',
+  'nvPsoLean',
   'nvExactQuads',
   'stableTextures',
   'adaptiveVram',

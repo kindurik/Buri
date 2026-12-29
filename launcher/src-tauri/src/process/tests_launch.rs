@@ -844,7 +844,6 @@ const OPTIONAL_OVERRIDES: &[&str] = &[
     "LARP_DUALSENSE",
     "LARP_DS_SDL",
     "LARP_DRIVER_CACHE_TRIM",
-    "LARP_MIP_BIAS",
 ];
 
 /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
@@ -1050,7 +1049,6 @@ fn unmanaged_larp_overrides_pass_through() {
         "LARP_NO_MODS",
         "LARP_WARP",
         "LARP_D3D12_DRED",
-        "LARP_MIP_BIAS",
     ] {
         assert!(
             !is_managed_larp_env(key),

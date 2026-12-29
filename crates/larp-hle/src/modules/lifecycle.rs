@@ -187,6 +187,9 @@ extern "system" fn window_proc(
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
+    if message == wm::WM_ACTIVATEAPP {
+        larp_core::shortcuts::window_in_front(wparam != 0);
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and
@@ -328,6 +331,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    larp_core::shortcuts::put_back_for_good();
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.

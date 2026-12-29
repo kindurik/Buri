@@ -88,7 +88,9 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
+    "LARP_NV_PSO_LEAN",
     "LARP_NV_EXACT_QUADS",
+    "LARP_COLOUR_FILTER",
     "LARP_STABLE_TEXTURES",
     "LARP_ADAPTIVE_VRAM",
     "LARP_FSR_PRECISE_PACING",
@@ -106,6 +108,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
+    "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
 ];
@@ -464,11 +467,12 @@ fn build_for_adapter(
             child.env("LARP_MODS_DIR", dir);
         }
     }
-    // Texture mip LOD bias: set only when `mipBias` is explicitly configured in
-    // launcher-config.json. Unmanaged so a user or launch script override (such as
-    // `LARP_MIP_BIAS=auto-soft`) passes through when unset.
+    // Texture mip LOD bias: an explicit numeric value wins; otherwise Buri's
+    // Auto-Soft toggle applies `auto-soft` (log2(render/display) under upscaling).
     if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());
+    } else if kind == Kind::Play && launch.mip_bias_auto {
+        child.env("LARP_MIP_BIAS", "auto-soft");
     }
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
     // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand,
@@ -519,6 +523,8 @@ fn build_for_adapter(
         child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     }
     child.env("LARP_LAZY_PIPELINES", if launch.lazy_pipelines { "1" } else { "0" });
+    child.env("LARP_NV_PSO_LEAN", if launch.nv_pso_lean { "1" } else { "0" });
+    child.env("LARP_COLOUR_FILTER", if launch.colour_filter { "1" } else { "0" });
     if launch.nv_exact_quads {
         child.env("LARP_NV_EXACT_QUADS", "1");
     }

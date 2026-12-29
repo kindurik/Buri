@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="ember">
+<html lang="en" data-theme="carbon">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -11,15 +11,14 @@
   <div id="app"></div>
   <div id="boot-splash" class="boot-splash" aria-hidden="true" data-tauri-drag-region>
     <div class="boot-splash-lockup">
-      <svg class="boot-splash-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="124" height="124" aria-hidden="true">
-        <g class="mark" fill="var(--accent, #f97316)">
-          <mask id="dawn-splash-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363">
-            <rect x="588" y="545" width="360" height="363" fill="white"/>
-            <path fill="black" class="dawn-feather" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/>
-            <path fill="black" class="dawn-water" d="M578 912H958V919H578ZM578 912H583V926H578ZM953 912H958V926H953ZM578 926H958V933.5H578ZM578 926H583V940H578ZM953 926H958V940H953Z"/>
+      <svg class="boot-splash-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="96" height="96" aria-hidden="true">
+        <defs>
+          <mask id="buri-splash-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+            <rect x="0" y="0" width="64" height="64" fill="white"/>
+            <path fill="black" fill-rule="evenodd" class="buri-glyph" d="M21 14H39Q48 14 46.5 23.5Q45.5 28.5 41 30.5Q47 32 45.5 40.5Q44 50 34 50H15L21 14ZM27.5 20.5L26 28H34.5Q38.5 28 39 24Q39.5 20.5 35.5 20.5ZM24.5 34.5L23 43.5H32.5Q37.5 43.5 38 39Q38.5 34.5 34 34.5Z"/>
           </mask>
-          <path mask="url(#dawn-splash-cut)" class="dawn-sky" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/>
-        </g>
+        </defs>
+        <path class="buri-shield" fill="var(--accent, #f4f4f5)" mask="url(#buri-splash-cut)" d="M18 4H46Q60 4 60 18V46Q60 60 46 60H18Q4 60 4 46V18Q4 4 18 4Z"/>
       </svg>
       <span class="boot-splash-word">BURI</span>
     </div>

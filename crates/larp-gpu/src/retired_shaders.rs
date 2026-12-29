@@ -4,9 +4,9 @@
 /// Take a name out of this list when a fixed replacement comes back.
 const RETIRED: &[&str] = &[
     // Issue #16: vertex explosions on palms, plants and ground cover (v0.4.6–v0.4.8).
+    // Note: a6a6702e5c2a8ba9.mesh returned as a bit-exact Tequila replacement.
     "adc5c689b0552cc2.mesh",
     "89a622617919c92a.mesh",
-    "a6a6702e5c2a8ba9.mesh",
     "b7a81f5b96f4ca93.mesh",
     // Orphaned foliage pixel replacements (paired with the retired foliage mesh shaders above).
     "64ea0f3428db6a24.pixel",

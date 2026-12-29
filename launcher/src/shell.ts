@@ -7,6 +7,7 @@ import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, pathsReady } from './controls'
+import { profileLabel, renderProfileControls } from './profiles'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
@@ -157,7 +158,7 @@ function getTopbarSubtitle(): string {
     case 'Benchmark':
       return t('Measure frame rates with VIrage and compare runs.')
     case 'Saves':
-      return t('VODKA backs up your saves before every import or update.')
+      return t('Buri backs up your saves before every import or update.')
     case 'Logs':
       return ''
   }
@@ -357,7 +358,7 @@ function drawPaletteDrawer(): void {
 
   if (resetBtn) {
     resetBtn.textContent = custom ? t('Reset Overrides') : t('Reset Default')
-    resetBtn.disabled = !custom && activePreset === 'ember'
+    resetBtn.disabled = !custom && activePreset === 'carbon'
   }
 }
 
@@ -401,7 +402,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   const resetBtn = el<HTMLButtonElement>('palette-reset-btn')
   if (resetBtn) {
     resetBtn.textContent = custom ? t('Reset Overrides') : t('Reset Default')
-    resetBtn.disabled = !custom && activePreset === 'ember'
+    resetBtn.disabled = !custom && activePreset === 'carbon'
   }
 
   scheduleColorSave()
@@ -444,6 +445,8 @@ export function positionMarks(): void {
     const selected = mark.parentElement?.querySelector<HTMLElement>('[aria-selected=true]')
     mark.style.setProperty('--x', (selected ? selected.offsetLeft : 0) + 'px')
     mark.style.setProperty('--w', (selected ? selected.offsetWidth : 0) + 'px')
+    mark.style.setProperty('--y', (selected ? selected.offsetTop : 0) + 'px')
+    mark.style.setProperty('--h', (selected ? selected.offsetHeight : 0) + 'px')
     // Paint the initial selection at full width. Only subsequent moves slide.
     if (selected && !mark.classList.contains('placed')) {
       mark.getBoundingClientRect()
@@ -802,10 +805,31 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'palette-reset': {
       const activePreset = detectActivePreset(state.config.theme)
       const custom = hasCustomTokenOverrides(state.config.theme)
-      state.config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('ember')
+      state.config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('carbon')
       applyThemeToDocument(state.config.theme)
       drawPaletteDrawer()
       updatePaletteTrigger()
+      await saveConfig()
+      break
+    }
+    case 'toggle-buri-quick': {
+      const key = triggerBtn?.dataset.buriKey
+      if (key === 'colourFilter') {
+        state.config.launch.colourFilter = !state.config.launch.colourFilter
+      } else if (key === 'mipBiasAuto') {
+        if (state.config.launch.mipBias !== null) {
+          state.config.launch.mipBias = null
+          state.config.launch.mipBiasAuto = true
+        } else {
+          state.config.launch.mipBiasAuto = !state.config.launch.mipBiasAuto
+        }
+      } else if (key === 'nvPsoLean') {
+        state.config.launch.nvPsoLean = !state.config.launch.nvPsoLean
+      } else {
+        break
+      }
+      refreshSettingsViewPreservingFocus()
+      updateChrome()
       await saveConfig()
       break
     }
@@ -970,6 +994,10 @@ function fitTopBar(): void {
   const top = app.querySelector<HTMLElement>('.top')
   const nav = top?.querySelector<HTMLElement>('.nav')
   if (!top || !nav) return
+  if (getComputedStyle(top).flexDirection === 'column') {
+    top.classList.remove('compact-links', 'support-icons', 'icon-links')
+    return
+  }
   // Measure only tab boxes. The animated slab and badge can extend beyond them.
   const tabs = nav.querySelectorAll<HTMLElement>('.nv')
   const overflows = () => {
@@ -1000,7 +1028,8 @@ function mountShell(): void {
   window.addEventListener('resize', fitShell)
   void document.fonts.ready.then(fitShell)
   const websiteTitle = tx('Open the Buri repository on GitHub (github.com/kindurik/Buri)')
-  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #ff7412)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
+  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28" aria-hidden="true" data-tauri-drag-region><defs><mask id="buri-brand-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><rect x="0" y="0" width="64" height="64" fill="white"/><path fill="black" fill-rule="evenodd" d="M21 14H39Q48 14 46.5 23.5Q45.5 28.5 41 30.5Q47 32 45.5 40.5Q44 50 34 50H15L21 14ZM27.5 20.5L26 28H34.5Q38.5 28 39 24Q39.5 20.5 35.5 20.5ZM24.5 34.5L23 43.5H32.5Q37.5 43.5 38 39Q38.5 34.5 34 34.5Z"/></mask></defs><path fill="var(--accent, #f4f4f5)" mask="url(#buri-brand-cut)" d="M18 4H46Q60 4 60 18V46Q60 60 46 60H18Q4 60 4 46V18Q4 4 18 4Z"/></svg>`
+  const versionTag = state.boot?.appVersion ? `<span class="brand-ver" data-tauri-drag-region>v${esc(state.boot.appVersion)}</span>` : ''
   closeDropdown(app)
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
@@ -1013,27 +1042,25 @@ function mountShell(): void {
       </div>
 
       <header class="top" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region>${brandMark}<b data-tauri-drag-region>BURI</b></div>
+        <div class="brand" data-tauri-drag-region>${brandMark}<b data-tauri-drag-region>BURI</b>${versionTag}</div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
           ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="pane"
-            aria-selected="${id === primaryTab()}">${tx(id)}
+            aria-selected="${id === primaryTab()}"><span class="nv-icon" aria-hidden="true">${pages[id].icon}</span><span class="nv-label">${tx(id)}</span>
             ${id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>' : ''}
           </button>`).join('')}
         </nav>
         <div class="grow" data-tauri-drag-region></div>
+        <div class="rail-profile">
+          <button type="button" class="pf" popovertarget="settings-profile-bar" aria-label="${tx('Manage profiles')}" title="${tx('Settings profile')}">
+            <bdi id="profile-caption">${esc(profileLabel(state.config.activeProfile))}</bdi>${icons.chevron}
+          </button>
+          <div popover id="settings-profile-bar">${renderProfileControls()}</div>
+        </div>
         <div class="rail-links">
           <button type="button" class="rail-link website" data-action="open-link" data-link="website" aria-label="${websiteTitle}" title="${websiteTitle}">
             <span class="rail-link-icon">${icons.website}</span>
             <span class="rail-link-text"><strong dir="ltr">kindurik/Buri</strong><small>${tx('GitHub repo')}</small></span>
-          </button>
-          <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" aria-label="${tx('Join Fluxer')}" title="${tx('Join the VODKA server on Fluxer')}">
-            <span class="rail-link-icon">${icons.fluxer}</span>
-            <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
-          </button>
-          <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" aria-label="${tx('Support VODKA')}" title="${tx('Support VODKA on Ko-fi')}">
-            <span class="rail-link-icon">${icons.kofi}</span>
-            <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
           </button>
         </div>
       </header>

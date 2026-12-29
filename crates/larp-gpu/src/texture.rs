@@ -303,9 +303,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
             list.flush_pending_barriers();
+            // The common layout holds the write but orders nothing: a draw ahead may still be
+            // reading the view's texture, and the one behind must see the new texels.
+            let [ahead, behind] = crate::barriers::around_alias_write(to);
+            crate::barriers::record_textures7(&list.list7, &[ahead]);
             // SAFETY: an open list and live compatible resources (`from` is in
             // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
             unsafe { list.list.CopyResource(to, from) };
+            crate::barriers::record_textures7(&list.list7, &[behind]);
             return true;
         }
         AliasPlan::Through(through) => {
@@ -381,10 +386,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+        // The common layout holds the write but orders nothing: a draw ahead may still be
+        // reading the view's texture, and the one behind must see the new texels.
+        let [ahead, behind] = crate::barriers::around_alias_write(to);
+        crate::barriers::record_textures7(&list.list7, &[ahead]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
+        crate::barriers::record_textures7(&list.list7, &[behind]);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }

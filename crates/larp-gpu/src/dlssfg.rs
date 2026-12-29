@@ -556,7 +556,32 @@ struct Inputs {
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
+/// Warm slots retained on <= 6 GiB cards when sweeping idle frame-gen input copies.
+const COPY_SLOTS_KEEP_SIX_GIB: usize = 4;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+fn trim_idle_slots<T>(pool: &mut Vec<Arc<T>>, keep: usize) -> usize {
+    let mut dropped = 0;
+    let mut i = pool.len();
+    while pool.len() > keep && i > 0 {
+        i -= 1;
+        if Arc::strong_count(&pool[i]) == 1 {
+            pool.swap_remove(i);
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Drops idle frame-gen `(depth, motion_vectors)` copy pairs above
+/// [`COPY_SLOTS_KEEP_SIX_GIB`] on <= 6 GiB cards (called from `host::sweep()`).
+pub(crate) fn trim_idle_copies() {
+    if !crate::cardmem::six_gib_budget() {
+        return;
+    }
+    let mut pool = held(&COPIES);
+    trim_idle_slots(&mut pool, COPY_SLOTS_KEEP_SIX_GIB);
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -777,19 +802,26 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let nr_epoch = crate::dlss::nr::epoch();
     let serial = if nr_epoch == 0 { 0 } else { SERIAL.fetch_add(1, Relaxed) + 1 };
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    let pose = camera
+        .as_ref()
+        .and_then(|c| View::validated(c, d.planes, d.fov, d.depth_inverted))
+        .map(|v| v.pose());
+    let frame = crate::frame::current();
+    let before = held(&LAST_DISPATCH).replace((frame, pose));
     let inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
-        vectors_scale: d.vectors_scale,
-        jitter: d.jitter,
-        reset: d.reset,
+        vectors_scale: sanitize_fg_scale(d.vectors_scale),
+        jitter: sanitize_fg_jitter(d.jitter),
+        reset: kept_reset(d.reset, before, frame, pose),
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
         consumed: crate::framewarp::snapshot_consumed(),
         serial,
         nr_epoch,
@@ -802,6 +834,51 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     if let Some((view, consumed)) = warp {
         crate::framewarp::publish_view(view.filter(|_| !cut), consumed);
     }
+}
+
+/// Replaces non-finite jitter components with `0.0` before passing them to FG
+/// (adapted from Mothercore/Vodka Continued `76289688`, GPL-3.0-or-later).
+fn sanitize_fg_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces non-finite or zero motion-vector scales with `1.0` before FG.
+fn sanitize_fg_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if !v.is_finite() || v == 0.0 { 1.0 } else { v })
+}
+
+type Pose = ([f64; 3], [f64; 3], f64);
+
+fn is_camera_cut(
+    prev_pos: [f64; 3],
+    cur_pos: [f64; 3],
+    prev_fwd: [f64; 3],
+    cur_fwd: [f64; 3],
+    prev_fov: f64,
+    cur_fov: f64,
+) -> bool {
+    let dx = cur_pos[0] - prev_pos[0];
+    let dy = cur_pos[1] - prev_pos[1];
+    let dz = cur_pos[2] - prev_pos[2];
+    if dx * dx + dy * dy + dz * dz > 25.0 * 25.0 {
+        return true;
+    }
+    let cos_angle = prev_fwd[0] * cur_fwd[0] + prev_fwd[1] * cur_fwd[1] + prev_fwd[2] * cur_fwd[2];
+    if cos_angle < 0.707 {
+        return true;
+    }
+    (cur_fov - prev_fov).abs() > 0.25 * prev_fov
+}
+
+static LAST_DISPATCH: Mutex<Option<(u64, Option<Pose>)>> = Mutex::new(None);
+
+/// Keeps FG resets only when a camera cut is not ruled out (stops false title
+/// resets from smearing/flickering rear bumpers & edges under FSR FG).
+fn kept_reset(asked: bool, before: Option<(u64, Option<Pose>)>, frame: u64, now: Option<Pose>) -> bool {
+    let (Some((then, Some(a))), Some(b)) = (before, now) else {
+        return asked;
+    };
+    asked && (frame > then.saturating_add(1) || is_camera_cut(a.0, b.0, a.1, b.1, a.2, b.2))
 }
 
 /// Replace inputs from an earlier dispatch on this list. Clear the
@@ -1049,6 +1126,10 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::validated(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    fn validated(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1071,9 +1152,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1092,7 +1173,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1123,6 +1204,15 @@ impl View {
     fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+
+    /// Position, back axis, and vertical FOV (radians) for cut detection.
+    fn pose(&self) -> Pose {
+        (
+            [self.to_world[3][0], self.to_world[3][1], self.to_world[3][2]],
+            [self.to_world[2][0], self.to_world[2][1], self.to_world[2][2]],
+            f64::from(self.fov),
+        )
     }
 }
 
@@ -2732,5 +2822,16 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn trim_idle_slots_keeps_in_flight_and_warm_floor() {
+        let mut pool: Vec<_> = (0..8).map(Arc::new).collect();
+        let held = [pool[1].clone(), pool[6].clone()];
+        assert_eq!(super::trim_idle_slots(&mut pool, super::COPY_SLOTS_KEEP_SIX_GIB), 4);
+        assert_eq!(pool.len(), super::COPY_SLOTS_KEEP_SIX_GIB);
+        assert!(held.iter().all(|h| pool.iter().any(|p| Arc::ptr_eq(p, h))));
+        assert_eq!(super::trim_idle_slots(&mut pool, super::COPY_SLOTS_KEEP_SIX_GIB), 0);
+        drop(held);
     }
 }

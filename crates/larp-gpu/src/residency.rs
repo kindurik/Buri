@@ -234,17 +234,24 @@ pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
-// Opt-in NVIDIA VRAM residency priorities (`LARP_NV_RESIDENCY_PRIORITY=1`),
-// adapted from VIctory Bogdy V2.5/V2.7 (`crates/bogdy-gpu/src/residency.rs`, GPL-3.0).
+// Native Windows NVIDIA VRAM residency priorities (`LARP_NV_RESIDENCY_PRIORITY`,
+// default on on native Windows NVIDIA; opt-in on Wine/Proton), adapted from
+// VIctory Bogdy V2.5/V2.7 (`crates/bogdy-gpu/src/residency.rs`, GPL-3.0) and
+// Vodka Continued (`committed_target_priority` + Darner PR #1180 / Baphomet
+// `LARP_RESIDENCY_TITLE_HEAP`, GPL-3.0-or-later).
 //
-// Under memory pressure on a 6–12 GB NVIDIA card, WDDM ranks all committed
-// textures equally and may evict active render targets or depth buffers over
-// PCIe before cold streamed textures. Assigning HIGH to render targets/depth
-// and Elevated to UAV textures keeps hot frame targets resident first with
-// zero quality impact and zero overhead when within budget.
+// Under memory pressure on a 6-12 GB card, WDDM ranks unprioritized heaps and
+// committed textures at NORMAL and may evict the ~182 MB title graphics heap
+// (`FedHeap`) or active render targets/depth buffers over PCIe before cold
+// streamed textures. Assigning HIGH to `FedHeap` and RT/DS targets and Elevated
+// to UAVs keeps hot per-frame data in GDDR6 with zero quality impact.
 
-/// Opt-in environment variable for NVIDIA texture residency priorities.
+/// Environment variable for NVIDIA texture residency priorities
+/// (default on on native Windows NVIDIA; `0`/`off` disables).
 pub(crate) const NV_PRIORITY_SWITCH: &str = "LARP_NV_RESIDENCY_PRIORITY";
+/// Environment variable for the title's graphics heap (`FedHeap`, ~182 MB)
+/// residency priority (`LARP_RESIDENCY_TITLE_HEAP=0` leaves it at default).
+pub(crate) const TITLE_HEAP_SWITCH: &str = "LARP_RESIDENCY_TITLE_HEAP";
 
 /// Residency tier for a committed card texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,15 +285,54 @@ pub(crate) const fn tier_for_flags(flags: u32) -> Option<Tier> {
     }
 }
 
-fn nv_priority_asked(nvidia: bool, value: Option<&str>) -> bool {
-    nvidia
-        && value.is_some_and(|v| {
-            let v = v.trim();
-            v == "1"
-                || ["on", "true", "yes"]
-                    .iter()
-                    .any(|w| v.eq_ignore_ascii_case(w))
+fn title_heap_wanted(alias_pool: bool, own: bool) -> bool {
+    alias_pool && own
+}
+
+/// Keeps the card's copy of the title's graphics heap (`FedHeap`, ~182 MB, read
+/// by every frame's shaders) at `D3D12_RESIDENCY_PRIORITY_HIGH` so Windows does
+/// not evict it to system RAM when a nearly full card allocates a new HIGH heap.
+/// Adapted from Darner PR #1180 (Baphomet) via Vodka Continued 1.1.0.
+pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    let on = title_heap_wanted(
+        crate::enabled_by_default("LARP_RESIDENCY_ALIAS_POOL"),
+        crate::enabled_by_default(TITLE_HEAP_SWITCH),
+    );
+    let result = if on {
+        let value = D3D12_RESIDENCY_PRIORITY_HIGH;
+        device.cast::<ID3D12Device1>().and_then(|d| {
+            heap.cast::<ID3D12Pageable>().and_then(|p| {
+                // SAFETY: one whole ID3D12Heap (never a placed resource) and matching priority.
+                unsafe { d.SetResidencyPriority(1, [Some(p)].as_ptr(), &value) }
+            })
         })
+    } else {
+        Ok(())
+    };
+    FIRST.call_once(|| {
+        tracing::info!(
+            class = "TitleHeap",
+            requested = if on { "high" } else { "default" },
+            applied = on && result.is_ok(),
+            "target residency priority (LARP_RESIDENCY_TITLE_HEAP)"
+        );
+    });
+    if let Err(error) = result {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(class = "TitleHeap", %error, "target residency priority unavailable"));
+    }
+}
+
+fn nv_priority_asked(nvidia: bool, on_wine: bool, alias_pool: bool, value: Option<&str>) -> bool {
+    if !nvidia || !alias_pool {
+        return false;
+    }
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || ["off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w)) => false,
+        Some(v) if v == "1" || ["on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)) => true,
+        _ => !on_wine,
+    }
 }
 
 fn nv_priority_on() -> bool {
@@ -294,11 +340,13 @@ fn nv_priority_on() -> bool {
     *ON.get_or_init(|| {
         let active = nv_priority_asked(
             larp_shader::emit::host_nvidia(),
+            crate::host::on_wine(),
+            crate::enabled_by_default("LARP_RESIDENCY_ALIAS_POOL"),
             std::env::var(NV_PRIORITY_SWITCH).ok().as_deref(),
         );
         if active {
             tracing::info!(
-                "residency: NVIDIA texture residency priorities active (LARP_NV_RESIDENCY_PRIORITY=1): RT/DS=HIGH, UAV=ELEVATED"
+                "residency: NVIDIA texture residency priorities active (LARP_NV_RESIDENCY_PRIORITY=0 to disable): RT/DS=HIGH, UAV=ELEVATED"
             );
         }
         active
@@ -308,7 +356,7 @@ fn nv_priority_on() -> bool {
 static PRIORITIZED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Assigns a residency priority to committed card `texture` based on its
-/// `D3D12_RESOURCE_FLAGS`, when `LARP_NV_RESIDENCY_PRIORITY=1` is active on NVIDIA.
+/// `D3D12_RESOURCE_FLAGS`, when NVIDIA residency priorities are active.
 pub(crate) fn prioritize_texture(device: &ID3D12Device, texture: &ID3D12Resource, flags: u32) {
     let Some(tier) = tier_for_flags(flags) else { return };
     if !nv_priority_on() {
@@ -359,11 +407,21 @@ mod tests {
     }
 
     #[test]
-    fn nv_priority_gates_strictly_to_nvidia_opt_in() {
-        assert!(!nv_priority_asked(false, Some("1")));
-        assert!(!nv_priority_asked(true, None));
-        assert!(!nv_priority_asked(true, Some("0")));
-        assert!(nv_priority_asked(true, Some("1")));
-        assert!(nv_priority_asked(true, Some("on")));
+    fn either_switch_leaves_the_title_heap_at_the_default() {
+        assert!(title_heap_wanted(true, true));
+        assert!(!title_heap_wanted(true, false));
+        assert!(!title_heap_wanted(false, true));
+    }
+
+    #[test]
+    fn nv_priority_defaults_on_native_windows_nvidia_and_opt_in_on_wine() {
+        assert!(!nv_priority_asked(false, false, true, Some("1")));
+        assert!(nv_priority_asked(true, false, true, None));
+        assert!(!nv_priority_asked(true, false, true, Some("0")));
+        assert!(!nv_priority_asked(true, false, true, Some("off")));
+        assert!(!nv_priority_asked(true, false, false, None));
+        assert!(!nv_priority_asked(true, true, true, None));
+        assert!(nv_priority_asked(true, true, true, Some("1")));
+        assert!(nv_priority_asked(true, true, true, Some("on")));
     }
 }

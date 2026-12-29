@@ -463,6 +463,36 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     around_resource(texture.as_raw(), sub, layout, access)
 }
 
+/// The barriers ahead of and behind an alias copy's write of `texture`, the
+/// host texture of a view the title placed in another's memory
+/// (`crate::texture::alias`). It stays in the common layout, which holds both
+/// the write and a shader's read but orders neither: a list ahead in the same
+/// submission, or this one before the source was written again, may have read
+/// it, and the title's shaders read it next. The title has no barrier for it:
+/// on the console the two are one memory. (ALL with COMMON is legal on every
+/// kind of list.)
+pub(crate) fn around_alias_write(texture: &ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    alias_write_sides(texture.as_raw())
+}
+
+fn alias_write_sides(resource: *mut core::ffi::c_void) -> [Texture; 2] {
+    let ahead = Texture {
+        sync: [SYNC_ALL, SYNC_COPY],
+        access: [ACCESS_COMMON, ACCESS_COPY_DEST],
+        layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+        resource,
+        sub: WHOLE,
+        flags: 0,
+    };
+    let behind = Texture {
+        sync: [SYNC_COPY, SYNC_ALL],
+        access: [ACCESS_COPY_DEST, ACCESS_COMMON],
+        ..ahead
+    };
+    [ahead, behind]
+}
+
 fn around_resource(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
@@ -530,22 +560,28 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if barriers.is_empty() {
+        return;
+    }
+    let compute = crate::queues::async_compute()
+        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if compute {
+        let textures: Vec<_> = barriers.iter().map(sanitize_compute_texture).collect();
+        record(list7, &[], &textures);
+    } else {
+        record(list7, &[], barriers);
+    }
+}
+
+/// One `Barrier` call of the texture barriers `barriers` into `list`, a
+/// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => {
-            // Helper lists have no HostList or saved title batch.
-            let compute = crate::queues::async_compute()
-                && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-            if compute {
-                let textures: Vec<_> = barriers.iter().map(sanitize_compute_texture).collect();
-                record(&list7, &[], &textures);
-            } else {
-                record(&list7, &[], barriers);
-            }
-        }
+        Ok(list7) => record_textures7(&list7, barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -1149,6 +1185,14 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let twin = if twin.is_none()
+            && depth_unordered
+            && (layout_touches_twin(r.layout[0]) || layout_touches_twin(r.layout[1]))
+        {
+            crate::resource::ensure_twin(resource)
+        } else {
+            twin
+        };
         let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
@@ -1978,10 +2022,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         let mut invalidates_twin = false;
-        for (at, texture, says) in read.statements() {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        list.stated_many(&read.copies, read.statements().map(|(at, texture, says)| {
             invalidates_twin |= texture.discards_contents();
-        }
+            (at, texture.sub, texture.layout[1], says)
+        }));
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
@@ -2010,7 +2054,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             } else {
                 list.note_gpu_barrier_work();
             }
-            list.bump_indirect_epoch();
+            // Only buffer/global barriers can order shader writes to buffer or
+            // indirect-argument memory; texture-only layout transitions already
+            // track texture writes separately and should not wipe CBV/SRV/stage caches.
+            if !read.kept.is_empty() {
+                list.bump_indirect_epoch();
+            }
             if read.twins.is_empty() && coalesce_list_barriers() {
                 list.queue_barriers(&read.kept, &read.textures);
             } else {
@@ -3485,5 +3534,22 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
         }
+    }
+
+    #[test]
+    fn an_alias_write_waits_for_earlier_reads_and_is_seen_by_later_ones() {
+        let texture = 0x5000 as *mut core::ffi::c_void;
+        let sides = alias_write_sides(texture).map(|b| {
+            assert_eq!((b.resource, b.sub, b.flags), (texture, WHOLE, 0));
+            assert_eq!(b.layout, [LAYOUT_COMMON; 2]);
+            (b.sync, b.access)
+        });
+        assert_eq!(
+            sides,
+            [
+                ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST]),
+                ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON]),
+            ]
+        );
     }
 }

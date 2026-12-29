@@ -78,8 +78,12 @@ pub(crate) struct Shader {
     pub(crate) air_volume: bool,
     /// `CS_SpatialFilterAlpha`: 3D transparent/particle lighting volume pass.
     pub(crate) alpha_volume: bool,
+    /// 2D volumetric fog & light-shaft march (`6697dff15287e544` / `e71c92f2a86c8760`).
+    pub(crate) vol_march: bool,
     /// `34fb51b8a0312e82`: Temporal GI & Specular accumulation pass (receives no-RT SSR + SSGI-Lite).
     pub(crate) temporal_gi: bool,
+    /// GTX-tuned Darner SH GI + indoor light records + mirror ambient classification.
+    pub(crate) ambient: crate::no_rt_ambient::Parts,
     /// `PS_CompositeIndirectDrawBlend` (`456f02b52910aabc`): pure-blend DoF composite that is an
     /// exact no-op (`alpha == 0`, no depth/stencil/UAV writes) when `depth_of_field = off`.
     pub(crate) dof_noop_composite: bool,
@@ -95,6 +99,13 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+}
+
+impl Shader {
+    /// The title's name of the program, as its container holds it (Vodka Continued `a47362cf`).
+    pub(crate) fn title_name(&self) -> Option<&str> {
+        crate::cullfirst::program_name(&self.container)
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -200,7 +211,9 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
             let material_masks = stage == "compute" && crate::no_rt_reflect::is_material_masks(&hash);
             let air_volume = stage == "compute" && crate::no_rt_reflect::is_air_volume(&bytes);
             let alpha_volume = stage == "compute" && crate::no_rt_reflect::is_alpha_volume(&bytes);
+            let vol_march = stage == "compute" && crate::no_rt_reflect::is_vol_march(&hash);
             let temporal_gi = stage == "compute" && crate::no_rt_ssr::is_temporal_gi(&hash);
+            let ambient = crate::no_rt_ambient::Parts::of(stage, &hash, &bytes);
             let dof_noop_composite = is_dof_noop_composite_shader(stage, &hash);
             let shader = Arc::new(Shader {
                 stage,
@@ -211,7 +224,9 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 material_masks,
                 air_volume,
                 alpha_volume,
+                vol_march,
                 temporal_gi,
+                ambient,
                 dof_noop_composite,
                 container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
@@ -719,7 +734,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         material_masks: false,
         air_volume: false,
         alpha_volume: false,
+        vol_march: false,
         temporal_gi: false,
+        ambient: Default::default(),
         dof_noop_composite: false,
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
@@ -961,7 +978,13 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Precomputed skip bits (`SKIP_ENV`, `SKIP_NO_RT`, `HAS_DOF_NOOP`) so hot
+    /// draw/dispatch checks test one byte instead of walking `shaders`.
+    skip_flags: u8,
 }
+const SKIP_ENV: u8 = 1 << 0;
+const SKIP_NO_RT: u8 = 1 << 1;
+const HAS_DOF_NOOP: u8 = 1 << 2;
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 /// Stage names, in description order.
@@ -1078,7 +1101,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    !this.is_null() && (pipeline(this).skip_flags & SKIP_ENV) != 0
 }
 
 /// Whether `shaders` contains a dead all-miss RT compute pass skipped on hosts without inline
@@ -1095,7 +1118,7 @@ pub(super) fn no_rt_skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 }
 
 pub(crate) fn is_no_rt_skip(this: This) -> bool {
-    !this.is_null() && no_rt_skipped_shader(&pipeline(this).shaders).is_some()
+    !this.is_null() && (pipeline(this).skip_flags & SKIP_NO_RT) != 0
 }
 
 /// Pure-blend DoF bicubic composite (`PS_CompositeIndirectDrawBlend`, `456f02b52910aabc`),
@@ -1128,13 +1151,15 @@ fn is_dof_noop_composite_shader(stage: &str, hash: &str) -> bool {
         || (stage == "compute" && DOF_NOOP_COMPUTE_HASHES.contains(&hash))
 }
 
+#[cfg(test)]
 fn dof_noop_skip_for(dof_stripped: bool, shaders: &[Arc<Shader>]) -> bool {
     dof_stripped && shaders.iter().any(|shader| shader.dof_noop_composite)
 }
 
 pub(crate) fn is_dof_noop_skip(this: This) -> bool {
     !this.is_null()
-        && dof_noop_skip_for(crate::shader_cache::postfx_asked().dof, &pipeline(this).shaders)
+        && (pipeline(this).skip_flags & HAS_DOF_NOOP) != 0
+        && crate::shader_cache::postfx_asked().dof
 }
 
 #[test]
@@ -1160,7 +1185,9 @@ fn dof_noop_composite_skips_only_when_dof_is_stripped() {
             material_masks: false,
             air_volume: false,
             alpha_volume: false,
+            vol_march: false,
             temporal_gi: false,
+            ambient: Default::default(),
             dof_noop_composite: is_dof_noop_composite_shader(stage, hash),
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
@@ -1280,6 +1307,16 @@ fn hand_out(
         created::note(host.key(), &record, &shaders);
         make::created(host)
     };
+    let mut skip_flags = 0u8;
+    if skipped_shader(&shaders).is_some() {
+        skip_flags |= SKIP_ENV;
+    }
+    if no_rt_skipped_shader(&shaders).is_some() {
+        skip_flags |= SKIP_NO_RT;
+    }
+    if shaders.iter().any(|shader| shader.dof_noop_composite) {
+        skip_flags |= HAS_DOF_NOOP;
+    }
     let quad = OnceLock::new();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
@@ -1287,6 +1324,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        skip_flags,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1766,7 +1804,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, dead_without_inline_rt: false, ray_miss_reflect: false, material_masks: false, air_volume: false, alpha_volume: false, temporal_gi: false, dof_noop_composite: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, dead_without_inline_rt: false, ray_miss_reflect: false, material_masks: false, air_volume: false, alpha_volume: false, vol_march: false, temporal_gi: false, ambient: Default::default(), dof_noop_composite: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

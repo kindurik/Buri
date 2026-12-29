@@ -11,12 +11,16 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod anim_prio;
+pub mod crashguard;
 pub mod firstperson;
 mod host;
+pub mod joinwake;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
 pub mod population;
+pub mod recguard;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

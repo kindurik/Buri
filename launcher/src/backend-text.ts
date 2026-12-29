@@ -1,4 +1,4 @@
-import { getLanguage, t } from './i18n'
+import { brand, getLanguage, t, translate, unbrand } from './i18n'
 
 // The native launcher sends these formatted status strings over IPC. Localize
 // known messages for display only; the diagnostic log still receives the original.
@@ -59,7 +59,12 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/ Your previous VODKA saves were kept in (.+)\.$/, ' Your previous VODKA saves were kept in {0}.'],
 ]
 
+/** Display text for a status or error string: matched against the catalogs by its VODKA wording, shown as Buri. */
 export function backendText(source: string): string {
+  return brand(localize(unbrand(source)))
+}
+
+function localize(source: string): string {
   // Keep the launcher's initial label in every language until the scan reports counters.
   if (/^containers\s+scanning for shaders$/i.test(source)) {
     return t('Scanning game shader archives (~1–2 min on first pass)…')
@@ -115,7 +120,7 @@ export function backendText(source: string): string {
     const detail = failure ? t('VIrage failed ({0})', failure[1]) : t(missingReport[1])
     return t('{0}. Open the run folder to inspect runner-errors.log.', detail)
   }
-  let text = t(source)
+  let text = translate(source)
   for (const [pattern, template] of formattedMessages) {
     text = text.replace(pattern, (_full, ...args: unknown[]) => {
       const values = args.slice(0, -2).map(String)

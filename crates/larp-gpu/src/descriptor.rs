@@ -72,9 +72,78 @@ pub(crate) struct Heap {
     memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
-    /// 3); slots written before wait in `pending`.
+    /// 3); slots written before wait in `pending`. Set only once a make
+    /// succeeded: a failed one is tried again ([`FailedMakes`]).
     host: std::sync::OnceLock<Option<Arc<host::HostHeap>>>,
     pending: std::sync::Mutex<Vec<u32>>,
+    failed: FailedMakes,
+}
+
+/// The failed makes in a row of a heap's host heap, and when the last one
+/// ended ([`crate::host::now_ms`], 0: none failed). The next try waits
+/// ([`retry_due`]): a draw asks for its heaps several times, and a heap that
+/// can never be made must not be tried at each.
+#[derive(Default)]
+struct FailedMakes {
+    count: std::sync::atomic::AtomicU32,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl FailedMakes {
+    fn due(&self, now_ms: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        retry_due(self.last_ms.load(Relaxed), self.count.load(Relaxed), now_ms)
+    }
+
+    fn note(&self, now_ms: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.count.store(self.count.load(Relaxed).saturating_add(1), Relaxed);
+        self.last_ms.store(now_ms.max(1), Relaxed);
+    }
+}
+
+/// Whether a make may be tried at `now_ms`, after `failures` in a row of
+/// which the last ended at `last_ms` (0: none): a second after the first,
+/// doubled at each one more, up to a minute.
+fn retry_due(last_ms: u64, failures: u32, now_ms: u64) -> bool {
+    const FIRST_MS: u64 = 1_000;
+    const MOST_MS: u64 = 60_000;
+    let rest = (FIRST_MS << failures.saturating_sub(1).min(6)).min(MOST_MS);
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= rest
+}
+
+fn made_or_retried<'a, T>(
+    cell: &'a std::sync::OnceLock<Option<T>>,
+    failed: &FailedMakes,
+    pending: &std::sync::Mutex<Vec<u32>>,
+    now: impl Fn() -> u64,
+    make: impl FnOnce(&mut Vec<u32>) -> Option<T>,
+) -> Option<&'a T> {
+    if !failed.due(now()) {
+        return None;
+    }
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(made) = cell.get() {
+        return made.as_ref();
+    }
+    if !failed.due(now()) {
+        return None;
+    }
+    match make(&mut pending) {
+        Some(made) => cell.get_or_init(|| Some(made)).as_ref(),
+        None => {
+            failed.note(now());
+            None
+        }
+    }
+}
+
+fn note_pending(pending: &mut Vec<u32>, count: u32, index: u32) {
+    pending.push(index);
+    if pending.len() as u64 > 2 * u64::from(count) {
+        pending.sort_unstable();
+        pending.dedup();
+    }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -88,6 +157,13 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    /// Whether this heap gets a host heap ([`Heap::host`]): a shader-visible
+    /// view or sampler heap. Where it does and has none, its making failed
+    /// and is tried again, so a later call may return one.
+    pub(crate) fn takes_host(&self) -> bool {
+        self.desc.shader_visible()
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
@@ -95,28 +171,41 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_deref();
         }
-        if !self.desc.shader_visible() {
+        self.host_init()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn host_init(&self) -> Option<&host::HostHeap> {
+        if !self.takes_host() {
             return None;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let step = u64::from(increment(self.desc.kind)?);
+        let tried_before = self.failed.count.load(std::sync::atomic::Ordering::Relaxed);
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                let h = Arc::new(h);
-                if !self.samplers() {
-                    let mut heaps = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-                    heaps.retain(|(_, heap)| heap.strong_count() != 0);
-                    heaps.push((self.start, Arc::downgrade(&h)));
-                }
-                Some(h)
-            })
-            .as_deref()
+        let made = made_or_retried(&self.host, &self.failed, &self.pending, crate::host::now_ms, |pending| {
+            let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+            for i in pending.drain(..) {
+                h.mirror(i, self.start + u64::from(i) * step, false);
+            }
+            let h = Arc::new(h);
+            if !self.samplers() {
+                let mut heaps = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+                heaps.retain(|(_, heap)| heap.strong_count() != 0);
+                heaps.push((self.start, Arc::downgrade(&h)));
+            }
+            if tried_before != 0 {
+                tracing::info!(
+                    count = self.desc.count,
+                    sampler = self.samplers(),
+                    failed = tried_before,
+                    "host descriptor heap: made after failed tries"
+                );
+            }
+            Some(h)
+        });
+        made.map(|h| &**h)
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -152,7 +241,7 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), pending: Default::default(), failed: Default::default() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -277,7 +366,7 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => note_pending(&mut pending, heap.desc.count, index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -397,13 +486,39 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
+#[allow(dead_code)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+    release_dynamic_batch(&[(heap, first, n)]);
+}
+
+/// Gives back a batch of `(heap, first, n)` dynamic slot ranges, taking
+/// `SHADER_HEAPS.read()` once and grouping consecutive ranges per heap into a
+/// single [`HostHeap::release_many`] lock acquisition.
+pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read();
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+    let mut i = 0;
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    while i < items.len() {
+        let heap = items[i].0;
+        let start = i;
+        while i < items.len() && items[i].0 == heap {
+            i += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            if i - start == 1 {
+                host.release(items[start].1, items[start].2);
+            } else {
+                batch.clear();
+                batch.extend(items[start..i].iter().map(|&(_, first, n)| (first, n)));
+                host.release_many(&batch);
+            }
+        }
     }
 }
 
@@ -613,7 +728,7 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -788,7 +903,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1052,7 +1167,7 @@ fn words_for(mut view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1066,7 +1181,7 @@ fn words_for(mut view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1626,7 +1741,7 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
 /// can outlive its view and already name an unrelated resource. Only the
 /// primary resource owns the copy shown by the descriptor.
 pub(crate) fn pool_view_keys(resource: usize) -> Vec<u64> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
+    VIEWS.read().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
 }
 
 impl Views {
@@ -1651,7 +1766,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1695,7 +1810,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -1802,6 +1917,16 @@ pub(crate) enum DecodedRecord {
 pub(crate) fn record_words(handle: u64) -> [u64; 4] {
     // SAFETY: Both arrays have the same size and every bit pattern is valid.
     unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
+/// Reads a thread-private transient descriptor table slot (`Described::Transient`)
+/// directly without touching the 32 KiB `STRIPE` seqlock array. Transient tables
+/// are filled whole by the title's own 32-byte stores on the recording thread and
+/// are never mutated through [`writing`].
+#[inline]
+pub(crate) fn read_transient_words(handle: u64) -> [u64; 4] {
+    // SAFETY: Both arrays have the same size and every bit pattern is valid.
+    unsafe { std::mem::transmute(read_words::<8>(handle)) }
 }
 
 /// Decodes a valid view slot record from 4 pre-read `u64` words.
@@ -2147,6 +2272,7 @@ pub(crate) extern "system" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        failed: Default::default(),
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
@@ -2556,5 +2682,58 @@ mod stripe_line_tests {
         });
         let n = total.load(Relaxed) as f64;
         println!("table reads: {:.1} M records/s on 8 threads, {} slots (stripe {} bytes, {} stripes)", n / secs / 1e6, slots_n, std::mem::size_of::<Stripe>(), STRIPES);
+    }
+
+    #[test]
+    fn a_host_heap_that_failed_is_made_later_from_every_waiting_slot() {
+        let cell = std::sync::OnceLock::<Option<Vec<u32>>>::new();
+        let (failed, pending) = (FailedMakes::default(), std::sync::Mutex::new(vec![3, 7]));
+        let (clock, tries) = (std::cell::Cell::new(100u64), std::cell::Cell::new(0));
+        let ask = |works: bool| {
+            made_or_retried(&cell, &failed, &pending, || clock.get(), |waiting| {
+                tries.set(tries.get() + 1);
+                clock.set(clock.get() + 5_000);
+                works.then(|| std::mem::take(waiting))
+            })
+            .cloned()
+        };
+        assert_eq!(ask(false), None);
+        assert!(cell.get().is_none(), "a failure is not kept");
+        for at in [5_100, 6_099] {
+            clock.set(at);
+            assert_eq!((ask(true), tries.get()), (None, 1), "at {at}");
+        }
+        note_pending(&mut pending.lock().unwrap(), 32, 9);
+        clock.set(6_100);
+        assert_eq!((ask(false), tries.get()), (None, 2));
+        clock.set(13_099);
+        assert_eq!((ask(true), tries.get()), (None, 2));
+        clock.set(13_100);
+        assert_eq!(ask(true), Some(vec![3, 7, 9]));
+        assert!(pending.lock().unwrap().is_empty());
+        clock.set(100_000);
+        assert_eq!((ask(false), tries.get()), (Some(vec![3, 7, 9]), 3), "made once");
+    }
+
+    #[test]
+    fn failed_makes_rest_up_to_a_minute() {
+        assert!(retry_due(0, 0, 0));
+        assert!(!retry_due(100, 1, 1_099) && retry_due(100, 1, 1_100));
+        assert!(!retry_due(100, 3, 4_099) && retry_due(100, 3, 4_100));
+        for failures in [7, u32::MAX] {
+            assert!(!retry_due(100, failures, 60_099) && retry_due(100, failures, 60_100));
+        }
+    }
+
+    #[test]
+    fn slots_waiting_for_a_heap_are_kept_once_past_twice_its_size() {
+        let mut pending = Vec::new();
+        for write in 0..1_000u32 {
+            note_pending(&mut pending, 8, write % 8);
+            assert!(pending.len() <= 16, "{}", pending.len());
+        }
+        pending.sort_unstable();
+        pending.dedup();
+        assert_eq!(pending, (0..8).collect::<Vec<_>>());
     }
 }

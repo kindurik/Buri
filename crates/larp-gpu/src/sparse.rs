@@ -83,10 +83,12 @@ fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
 }
 
 fn idle_timeout_us() -> u64 {
-    if crate::cardmem::six_gib_budget() {
+    let six_gib = crate::cardmem::six_gib_budget();
+    let level = crate::cardmem::pressure_level();
+    if six_gib && level >= 1 {
         return PRESSURE_IDLE_US;
     }
-    idle_timeout_for(crate::cardmem::pressure_level(), || {
+    idle_timeout_for(level, || {
         // Avoid taking the card figures lock on every calm submission.
         // Like cardmem's frame sample, expire the hint even if frames stop.
         thread_local! {

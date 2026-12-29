@@ -96,7 +96,7 @@ function renderAppearanceSection(): string {
 function fields(keys: string[], filtering = false): string {
   return `<div class="flat-rows">${keys.map(key => {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
-    if ((key === 'nvExactQuads' || key === 'driverCachePressure') && !isNvidiaGpu()) return ''
+    if ((key === 'nvPsoLean' || key === 'nvExactQuads' || key === 'driverCachePressure') && !isNvidiaGpu()) return ''
     // The launcher never sets the light details for a Linux runner.
     if (key === 'gpuCrashAuto' && state.boot?.platform?.profile === false) return ''
     if (!filtering) {

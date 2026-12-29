@@ -761,8 +761,6 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("releases", "https://github.com/kindurik/Buri/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
     ("website", "https://github.com/kindurik/Buri"),
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("virage", "https://github.com/VIrage-bench/VIrage"),

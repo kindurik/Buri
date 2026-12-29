@@ -18,34 +18,46 @@ fn centered(canvas: &mut Canvas, rect: Rect, label: &str, style: TextStyle, colo
     canvas.text(Point::new(x, y), &label, style, colour);
 }
 
-/// The VODKA mark, a rounded square `size` wide.
+/// The Buri mark, a rounded square `size` wide with a "B" cut out of it.
 pub fn logo(canvas: &mut Canvas, theme: &Theme, at: Point, size: f32) {
-    // Keep the two closed paths in the original SVG's coordinates.
+    // Coordinates are those of the launcher's `H5-mini.svg` (viewBox 0 0 64 64).
+    // The two counters of the "B" are drawn last, in the square's colour, so the
+    // mark never depends on a polygon fill rule.
     enum Edge {
-        Line(i16, i16),
-        Quad(i16, i16, i16, i16),
+        Line(f32, f32),
+        Quad(f32, f32, f32, f32),
     }
     use Edge::{Line, Quad};
     const SQUARE: &[Edge] = &[
-        Line(588, 630), Quad(588, 545, 673, 545), Line(863, 545), Quad(948, 545, 948, 630),
-        Line(948, 823), Quad(948, 908, 863, 908), Line(673, 908), Quad(588, 908, 588, 823),
+        Line(18.0, 4.0), Line(46.0, 4.0), Quad(60.0, 4.0, 60.0, 18.0), Line(60.0, 46.0),
+        Quad(60.0, 60.0, 46.0, 60.0), Line(18.0, 60.0), Quad(4.0, 60.0, 4.0, 46.0), Line(4.0, 18.0),
+        Quad(4.0, 4.0, 18.0, 4.0),
     ];
     const GLYPH: &[Edge] = &[
-        Line(622, 644), Quad(615, 621, 636, 621), Line(690, 621), Quad(708, 621, 715, 640),
-        Line(766, 780), Line(825, 655), Quad(852, 585, 916, 612), Quad(929, 619, 922, 632),
-        Quad(858, 618, 835, 671), Quad(882, 637, 907, 666), Quad(868, 655, 814, 716),
-        Quad(865, 681, 893, 696), Quad(853, 696, 798, 766), Quad(830, 734, 875, 732),
-        Line(818, 841), Quad(807, 861, 790, 861), Line(749, 861), Quad(721, 861, 708, 831),
+        Line(21.0, 14.0), Line(39.0, 14.0), Quad(48.0, 14.0, 46.5, 23.5), Quad(45.5, 28.5, 41.0, 30.5),
+        Quad(47.0, 32.0, 45.5, 40.5), Quad(44.0, 50.0, 34.0, 50.0), Line(15.0, 50.0),
+    ];
+    const COUNTER_TOP: &[Edge] = &[
+        Line(27.5, 20.5), Line(26.0, 28.0), Line(34.5, 28.0), Quad(38.5, 28.0, 39.0, 24.0),
+        Quad(39.5, 20.5, 35.5, 20.5),
+    ];
+    const COUNTER_BOTTOM: &[Edge] = &[
+        Line(24.5, 34.5), Line(23.0, 43.5), Line(32.5, 43.5), Quad(37.5, 43.5, 38.0, 39.0),
+        Quad(38.5, 34.5, 34.0, 34.5),
     ];
     const STEPS: usize = 8;
     if !size.is_finite() || size <= 0.0 {
         return;
     }
-    // viewBox="588 545 360 363", centred in a square viewport.
-    let scale = size / 363.0;
-    let point = |x, y| Point::new(at.x + (f32::from(x) - 586.5) * scale, at.y + (f32::from(y) - 545.0) * scale);
+    let scale = size / 64.0;
+    let point = |x: f32, y: f32| Point::new(at.x + x * scale, at.y + y * scale);
     let mut points = Vec::with_capacity(GLYPH.len() * STEPS);
-    for (path, colour) in [(SQUARE, theme.accent), (GLYPH, theme.on_accent)] {
+    for (path, colour) in [
+        (SQUARE, theme.accent),
+        (GLYPH, theme.on_accent),
+        (COUNTER_TOP, theme.accent),
+        (COUNTER_BOTTOM, theme.accent),
+    ] {
         points.clear();
         let mut start = at;
         for edge in path {

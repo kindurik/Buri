@@ -1,7 +1,7 @@
 import type { ConfigFit } from '../../budget'
 import { graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
 import { t } from '../../i18n'
-import { compactGpuName, displayChoice, el, formatChoiceLabel, formatSliderReadout, replaceContent, settingValue, tx } from '../../render'
+import { compactGpuName, displayChoice, el, formatBytes, formatChoiceLabel, formatSliderReadout, isNvidiaGpu, replaceContent, settingValue, tx } from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderFitHint } from '../../vram-fit'
@@ -22,22 +22,62 @@ function verdict(fit: ConfigFit, preset?: string): string {
   return preset ? t('{0} fits your {1}', preset, gpu) : t('Your mix fits your {0}', gpu)
 }
 
+const PRESET_SUB: Record<string, string> = {
+  'max-fps': 'Highest framerate',
+  performance: '6 GB sweet spot',
+  balanced: 'Sharp and fluid',
+  quality: 'Maximum detail',
+}
+
+function renderBuriStrip(): string {
+  const launch = state.config.launch
+  const gpu = compactGpuName(state.hardware?.gpu)
+  const vram = state.hardware?.vramBytes ? formatBytes(state.hardware.vramBytes) : ''
+  const isGtx16 = /GTX\s*16\d\d/i.test(state.hardware?.gpu ?? '')
+  const mipLabel = launch.mipBias !== null
+    ? `${launch.mipBias}`
+    : launch.mipBiasAuto
+      ? t('Auto-Soft')
+      : t('Off')
+  const mipOn = launch.mipBias !== null || launch.mipBiasAuto
+  const hwPart = gpu
+    ? `<div class="buri-hw" title="${esc(state.hardware?.gpu ?? gpu)}">
+        <span class="buri-hw-name">${esc(gpu)}</span>
+        ${vram ? `<span class="buri-hw-meta">${esc(vram)}</span>` : ''}
+        ${isGtx16 ? '<span class="buri-hw-tag">NON-DXR</span>' : ''}
+      </div>`
+    : ''
+  const toggles: string[] = [
+    `<button type="button" class="buri-toggle${launch.colourFilter ? ' is-on' : ''}" data-action="toggle-buri-quick" data-buri-key="colourFilter" aria-pressed="${launch.colourFilter}" title="${tx('Balances flat daylight and boosts vibrance strictly on the 3D world plane before HUD (SDR & HDR10, ~0 ms cost).')}"><span>${tx('Colour Filter')}</span><strong>${launch.colourFilter ? tx('On') : tx('Off')}</strong></button>`,
+    `<button type="button" class="buri-toggle${mipOn ? ' is-on' : ''}" data-action="toggle-buri-quick" data-buri-key="mipBiasAuto" aria-pressed="${mipOn}" title="${tx('Automatically applies log2(render/display) negative mip bias when upscaling to keep roads and world textures sharp.')}"><span>${tx('Mip Bias')}</span><strong>${esc(mipLabel)}</strong></button>`,
+  ]
+  if (isNvidiaGpu()) {
+    toggles.push(
+      `<button type="button" class="buri-toggle${launch.nvPsoLean ? ' is-on' : ''}" data-action="toggle-buri-quick" data-buri-key="nvPsoLean" aria-pressed="${launch.nvPsoLean}" title="${tx('Caps startup PSO preload (6,000 drawn) and defers no-depth PSOs to save ~300 MB of driver VRAM on 6 GB NVIDIA cards.')}"><span>${tx('NV Lean PSO')}</span><strong>${launch.nvPsoLean ? tx('On') : tx('Off')}</strong></button>`,
+    )
+  }
+  return `<div class="buri-bar" role="group" aria-label="Buri Quick Tuning">
+    ${hwPart}
+    <div class="buri-toggles">${toggles.join('')}</div>
+  </div>`
+}
+
 export function renderGraphicsTop(fit: ConfigFit): string {
   const presets = graphicsPresets()
   const current = presets.find(matchesPreset)
   const history = presetHistory(current?.id)
   const entry = current ?? presets.find(item => item.id === history?.id) ?? presets.find(item => item.id === 'balanced')!
   const pending = state.hardwarePending || !state.settingsLoaded
-  const art = (id: string) => `<canvas width="264" height="264" data-art="${id}" aria-hidden="true"></canvas>`
   const hint = renderFitHint(fit) + (history?.undo && !history.undo.launch.console
     ? `<button type="button" class="link-btn" id="undo-preset" data-action="undo-preset">${tx('Undo')}</button>` : '')
   return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${hint}</div>
+    ${renderBuriStrip()}
     <div class="looks" role="radiogroup" aria-label="${tx('Quality preset')}">
       ${presets.map(item => `<button type="button" class="look" role="radio" id="graphics-${item.id}"
         data-action="graphics-preset" data-profile="${item.id}" aria-checked="${item === current}"
-        tabindex="${item === entry ? 0 : -1}"${pending ? ' disabled' : ''}>${art(item.id)}<span>${tx(item.label)}</span></button>`).join('')}
+        tabindex="${item === entry ? 0 : -1}"${pending ? ' disabled' : ''}><span>${tx(item.label)}</span><small>${tx(PRESET_SUB[item.id] ?? '')}</small></button>`).join('')}
       <span class="look custom" role="radio" data-profile="custom" aria-disabled="true"
-        aria-checked="${!current && !pending}"><span>${tx('Custom')}</span></span>
+        aria-checked="${!current && !pending}"><span>${tx('Custom')}</span><small>${tx('Manual mix')}</small></span>
     </div>`
 }
 
@@ -60,66 +100,9 @@ export function showPreset(id?: string): void {
     <dl class="costs">${facts.map(([key, text]) => `<div><dt>${tx(settingCopy[key].label)}</dt><dd>${esc(text)}</dd></div>`).join('')}</dl>`
 }
 
-// The logo, coarser or finer like the picture each preset gives.
-const letter = 'M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z'
-
-function drawArt(): void {
-  const path = new Path2D(letter)
-  for (const canvas of document.querySelectorAll<HTMLCanvasElement>('.look canvas')) {
-    const context = canvas.getContext('2d')
-    const id = canvas.dataset.art!
-    const size = canvas.width
-    const grid = id === 'max-fps' ? 11 : id === 'performance' ? 20 : size
-    const source = document.createElement('canvas')
-    source.width = source.height = grid
-    const draw = source.getContext('2d', { willReadFrequently: grid < size })
-    if (!context || !draw) continue
-    const look = canvas.closest<HTMLElement>('.look')!
-    const color = getComputedStyle(look).color
-    const alpha = look.getAttribute('aria-checked') === 'true' ? 0.24 : 0.15
-    draw.scale(grid / 330, grid / 330)
-    draw.translate(-604, -575)
-    draw.fillStyle = draw.strokeStyle = color
-    draw.fill(path)
-    if (id === 'quality') {
-      draw.save()
-      draw.clip(path)
-      draw.globalCompositeOperation = 'destination-out'
-      draw.lineWidth = 5
-      draw.beginPath()
-      for (let x = -40; x < 60; x++) {
-        draw.moveTo(560 + x * 15, 900)
-        draw.lineTo(640 + x * 15, 560)
-      }
-      draw.stroke()
-      draw.restore()
-      draw.lineWidth = 7
-      draw.stroke(path)
-    }
-    context.clearRect(0, 0, size, size)
-    context.globalAlpha = alpha
-    if (grid === size) {
-      context.drawImage(source, 0, 0)
-      continue
-    }
-    const pixels = draw.getImageData(0, 0, grid, grid).data
-    const step = size / grid
-    context.fillStyle = color
-    for (let x = 0; x < grid; x++) {
-      for (let y = 0; y < grid; y++) {
-        const cover = pixels[(y * grid + x) * 4 + 3] / 255
-        if (cover <= 0.12) continue
-        context.globalAlpha = alpha * cover
-        context.fillRect(x * step + 0.5, y * step + 0.5, step - 1.5, step - 1.5)
-      }
-    }
-  }
-}
-
 export function drawGraphicsTop(fit: ConfigFit, show: boolean): void {
   const host = el('graphics-top')
   if (!host) return
   host.hidden = !show
   replaceContent(host, show ? renderGraphicsTop(fit) : '')
-  if (show) drawArt()
 }

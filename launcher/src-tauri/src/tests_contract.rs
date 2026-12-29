@@ -72,9 +72,10 @@ fn empty_config_has_the_windows_wire_defaults() {
         r#"{
         "activeProfile": "Default", "profiles": {},
         "rainFixDefaultV090": true,
+        "carbonThemeV030": true,
         "language": "auto",
         "rememberWindowState": true,
-        "theme": {"preset": "ember", "colors": {}},
+        "theme": {"preset": "carbon", "colors": {}},
         "paths": {
             "gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",
             "bindings": "", "shaderReplace": "", "modsDir": ""
@@ -83,8 +84,8 @@ fn empty_config_has_the_windows_wire_defaults() {
             "console": "series-s", "resolution": "default", "skipIntro": true,
             "streamBudget": null, "cardBudget": null, "keptMipsMb": null,
             "ultimateEdition": false, "viceCityPack": false,
-            "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
-            "subrenderWorkers": 0, "lazyPipelines": false, "nvExactQuads": false,
+            "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null, "mipBiasAuto": true,
+            "subrenderWorkers": 0, "lazyPipelines": false, "nvPsoLean": true, "nvExactQuads": false, "colourFilter": true,
             "stableTextures": false,
             "adaptiveVram": false,
             "driverCachePressure": false,
@@ -104,6 +105,7 @@ fn empty_config_has_the_windows_wire_defaults() {
     assert_eq!(to_value(Config::default()).unwrap(), defaults);
     // Deserializing a legacy file leaves the migration pending until Config::load.
     defaults["rainFixDefaultV090"] = json!(false);
+    defaults["carbonThemeV030"] = json!(false);
     assert_eq!(
         to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap(),
         defaults

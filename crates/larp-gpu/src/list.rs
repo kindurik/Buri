@@ -125,7 +125,7 @@ struct List {
 struct Recorded {
     uploads: Vec<Vec<u8>>,
     host: Option<Arc<HostLease>>,
-    state: crate::draw::State,
+    state: Box<crate::draw::State>,
     earlier: Vec<Part>,
     gate: Vec<ValueWait>,
     taken: bool,
@@ -307,7 +307,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -352,18 +352,17 @@ static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
-/// Keep enough cleared draw states for the observed ~100-list gameplay load,
-/// without inheriting the much larger host-list retention ceiling.
-const SPARE_STATES_MOST: usize = 128;
+/// Keep enough cleared boxed draw states for concurrent `submitahead` +
+/// in-flight lists without falling back to `State::default()` allocations.
+const SPARE_STATES_MOST: usize = 256;
 
-/// Draw states of lists that have run, cleared (`State::clear`), for the
-/// title's lists whose state goes with their submission ([`detach`]): a
-/// state taken new there grew its vectors and maps again in every
-/// recording. At most [`SPARE_STATES_MOST`] of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+/// Draw states of lists that have run, cleared (`State::clear_for_recycle`),
+/// stored boxed so `Ahead::take` / `detach` swaps an 8-byte pointer instead of
+/// moving ~6 KiB by value multiple times per list.
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+fn spare_state() -> Box<crate::draw::State> {
     let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
     spare.unwrap_or_default()
 }
@@ -418,7 +417,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear();
+            state.clear_for_recycle();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < SPARE_STATES_MOST {
                 spare.push(state);
@@ -757,24 +756,38 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 impl Recorded {
-    fn take_payload(&mut self) -> (Vec<Vec<u8>>, crate::draw::State) {
+    fn take_payload(&mut self) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
         (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
     }
 }
 
-type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, crate::draw::State);
+type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, Box<crate::draw::State>);
 
 /// Both detach paths replace the entire recording under the same guard as
 /// tables_done. A repeated submission takes the spare and repeats only syncs.
-fn take_recording(this: This) -> Option<TakenRecording> {
+/// When `stop_on_waits` is true and the list has value waits, returns `Ok(None)`
+/// without mutating the list so the caller can hand the suffix to `detach_parts`.
+fn take_recording_inner(this: This, stop_on_waits: bool) -> Result<Option<TakenRecording>, ()> {
     let mut list = locked_recording(this);
-    let compute = list.host.as_ref()?.compute;
-    let fresh = HostLease::new(spare_list(compute)?);
+    if stop_on_waits && waits_in(&list) {
+        return Err(());
+    }
+    let Some(compute) = list.host.as_ref().map(|h| h.compute) else {
+        return Ok(None);
+    };
+    let Some(fresh) = spare_list(compute).map(HostLease::new) else {
+        return Ok(None);
+    };
     // A setup list may be resubmitted indefinitely without a reset. Leave
     // its empty placeholder in place on repeats, so even a borrowed one
     // never accumulates another pin per submission.
     let again = list.taken;
-    let host = if again { fresh } else { list.host.replace(fresh)? };
+    let host = if again {
+        fresh
+    } else {
+        let Some(prev) = list.host.replace(fresh) else { return Ok(None) };
+        prev
+    };
     let earlier = std::mem::take(&mut list.earlier);
     if !again && std::mem::take(&mut list.borrowed) {
         list.pins.extend(earlier.iter().map(|p| p.host.clone()));
@@ -792,7 +805,58 @@ fn take_recording(this: This) -> Option<TakenRecording> {
     });
     let gate = std::mem::take(&mut list.gate);
     let (uploads, state) = list.take_payload();
-    Some((host, earlier, gate, uploads, state))
+    Ok(Some((host, earlier, gate, uploads, state)))
+}
+
+fn take_recording(this: This) -> Option<TakenRecording> {
+    take_recording_inner(this, false).ok().flatten()
+}
+
+/// Single-pass `Ahead::take` detach: takes the wait-free prefix under one
+/// `recorded` lock per list (avoiding a separate `cut_list` pre-scan pass)
+/// and hands any wait-bearing suffix to [`detach_parts`].
+pub(crate) fn detach_ahead(lists: &[This]) -> (Vec<(Vec<Detached>, Vec<usize>)>, Parts) {
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
+    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
+    let mut order = Vec::with_capacity(lists.len());
+    let mut cut = lists.len();
+    for (idx, &this) in lists.iter().enumerate() {
+        if this.is_null() {
+            continue;
+        }
+        if let Some(places) = seen.get(&this) {
+            order.extend(places.clone());
+            continue;
+        }
+        let rec = match take_recording_inner(this, true) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => continue,
+            Err(()) => {
+                cut = idx;
+                break;
+            }
+        };
+        let (host, earlier, _, uploads, state) = rec;
+        let start = taken.len();
+        for part in earlier {
+            taken.push(Detached {
+                host: part.host,
+                _uploads: Vec::new(),
+                _state: None,
+            });
+        }
+        taken.push(Detached {
+            host,
+            _uploads: uploads,
+            _state: Some(state),
+        });
+        let places = start..taken.len();
+        order.extend(places.clone());
+        seen.insert(this, places);
+    }
+    let head = if cut > 0 { vec![(taken, order)] } else { Vec::new() };
+    let tail = if cut < lists.len() { detach_parts(&lists[cut..]) } else { Vec::new() };
+    (head, tail)
 }
 
 /// Takes the host sides of submitted lists without waits for memory values
@@ -802,10 +866,10 @@ fn take_recording(this: This) -> Option<TakenRecording> {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
     // The lists taken, with the places of their host lists in `taken`.
     let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
-    let mut order = Vec::new();
+    let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
@@ -1055,7 +1119,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // layer's own (an object at a loaded handle) is named as it is.
     let host = |r: This| -> Option<This> {
         let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
+        if copy.rest().is_some() {
+            list.holds_texture(&copy);
+            Some(copy.texture.as_raw().cast_const().cast())
+        } else {
+            Some(std::ptr::null())
+        }
     };
     match b.kind {
         0 => {
@@ -1090,9 +1159,20 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+                match crate::resource::host_side(b.first) {
+                    Some((_, Some(twin))) => {
+                        list.holds_twin(&twin);
+                        twin.colour.texture.as_raw().cast_const().cast()
+                    }
+                    Some((copy, None)) => {
+                        if copy.rest().is_some() {
+                            list.holds_texture(&copy);
+                            copy.texture.as_raw().cast_const().cast()
+                        } else {
+                            std::ptr::null()
+                        }
+                    }
+                    None => return None,
                 }
             },
             ..*b
@@ -1818,7 +1898,6 @@ extern "system" fn resolve(
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         list.note_gpu_work();
-        list.bump_indirect_epoch();
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -1898,7 +1977,6 @@ extern "system" fn clear_rtv(
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     list.note_gpu_work();
-    list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
@@ -1958,7 +2036,6 @@ extern "system" fn clear_dsv(
     );
     let dsv = host.dsv(private.as_ref().unwrap_or(texture), view.as_ref());
     list.note_gpu_work();
-    list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list

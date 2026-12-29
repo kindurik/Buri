@@ -950,11 +950,17 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let (kinds, programs) = if *ALL.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.trim() == "all")) {
+        (usize::MAX, usize::MAX)
+    } else {
+        (40, 30)
+    };
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(kinds).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draws: Vec<String> = last_stage.iter().take(programs).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -989,7 +995,22 @@ const DRAWS: &str = "draws: ";
 /// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
-        let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
+        let timed = times();
+        let programs: Vec<Cow<'static, str>> = p
+            .stages
+            .iter()
+            .map(|s| {
+                let name = program(s.shader.stage, &s.shader.hash);
+                if timed
+                    && let Some(title) = s.shader.title_name()
+                    && !name.contains('[')
+                {
+                    Cow::Owned(format!("{title} [{} {}]", s.shader.stage, s.shader.hash))
+                } else {
+                    name
+                }
+            })
+            .collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
             (true, false) => programs.join(" + "),

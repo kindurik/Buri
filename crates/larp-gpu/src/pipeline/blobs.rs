@@ -517,7 +517,7 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+    if queued_blobs(name).lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
     let Some(dir) = entries() else { return false };
@@ -539,7 +539,7 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
-    if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
+    if let Some(blob) = queued_blobs(name).lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = entries() else { return Found::Absent };
@@ -695,7 +695,15 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
-static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+type QueuedBlobs = Mutex<Option<HashMap<String, Arc<[u8]>>>>;
+
+/// Split lookups by the first byte of the pipeline name (`vodka-continued` `86057e9a`).
+/// Queue, load and completion for a given name must always lock the same map.
+fn queued_blobs(name: &str) -> &'static QueuedBlobs {
+    static QUEUED: [QueuedBlobs; 64] = [const { Mutex::new(None) }; 64];
+    let prefix = name.as_bytes().first_chunk().and_then(hex_pair).unwrap_or(0);
+    &QUEUED[usize::from(prefix) % QUEUED.len()]
+}
 
 /// Both a cached load and a fresh compilation can enter the driver compiler.
 /// Keep the guard inside the attempt so a refused load still takes the usual
@@ -1015,7 +1023,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     }
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
-    let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = queued_blobs(name).lock().unwrap_or_else(|e| e.into_inner());
     queued
         .get_or_insert_with(HashMap::new)
         .insert(name.to_owned(), Arc::clone(&blob));
@@ -1039,7 +1047,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
 /// which a replacement under the same name does not change.
 fn forget(name: &str, blob: &Arc<[u8]>) {
     QUEUED_BYTES.release(blob.len() as u64);
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    if let Some(queued) = queued_blobs(name).lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         && queued
             .get(name)
             .is_some_and(|entry| Arc::ptr_eq(entry, blob))
@@ -1628,5 +1636,14 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
+    }
+
+    #[test]
+    fn pending_blob_locks_follow_the_name_prefix() {
+        let a = "01000000000000000000000000000000";
+        let b = "02000000000000000000000000000000";
+        assert!(!std::ptr::eq(queued_blobs(a), queued_blobs(b)));
+        assert!(std::ptr::eq(queued_blobs(a), queued_blobs(&a.to_owned())));
+        assert!(std::ptr::eq(queued_blobs(""), queued_blobs("zz")));
     }
 }

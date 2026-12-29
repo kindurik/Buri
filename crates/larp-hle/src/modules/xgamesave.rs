@@ -252,8 +252,46 @@ fn commit(
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
-    Ok(())
+    rename_held(&staged, &dir.join(format!("v{number}")))
+}
+
+/// Maximum time to wait for another program (AV/backup) to close a handle inside
+/// a save folder before failing the rename.
+const HELD_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn is_held(e: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
+}
+
+/// Renames a save folder, retrying with exponential backoff (1 ms -> 50 ms, up to 1 s)
+/// when Windows reports another program has a file open inside the folder.
+fn rename_held(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut wait = Duration::from_millis(1);
+    let mut held = false;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if is_held(&e) && start.elapsed() < HELD_LIMIT => {
+                held = true;
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(50));
+            }
+            done => {
+                if held && done.is_ok() {
+                    let ms = start.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        dir = %from.display(),
+                        ms,
+                        "game save: waited for another program to close a file"
+                    );
+                }
+                return done;
+            }
+        }
+    }
 }
 
 // As with a new blob, flush an independent copy before committing it: the
@@ -1069,7 +1107,7 @@ fn delete_unlocked(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = rename_held(&dir, &gone) {
         return io_error!("delete_container", e);
     }
     let _ = std::fs::remove_dir_all(&gone);

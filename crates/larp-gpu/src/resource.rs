@@ -460,6 +460,41 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Returns the colour twin of depth+UAV texture `this`, creating it lazily once
+/// on first UAV view or `UNORDERED_ACCESS` barrier (~160 MB VRAM saved on unused
+/// depth+UAV targets).
+pub(crate) fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if let Some(t) = r.host.twin_once.get() {
+        return Some(std::sync::Arc::clone(t));
+    }
+    if r.host.twin_refused.load(Acquire) || !depth_and_unordered(this) {
+        return None;
+    }
+    let (copy, _) = hosted(this, true)?;
+    let _guard = r.host.twin_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = r.host.twin_once.get() {
+        return Some(std::sync::Arc::clone(t));
+    }
+    if r.host.twin_refused.load(Acquire) {
+        return None;
+    }
+    match twin_texture(&r.desc, &copy.texture) {
+        Some(t) => {
+            let _ = r.host.twin_once.set(std::sync::Arc::clone(&t));
+            Some(t)
+        }
+        None => {
+            r.host.twin_refused.store(true, Release);
+            None
+        }
+    }
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
@@ -467,14 +502,12 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let _ = ensure_twin(this)?;
+    let t = resource(this).host.twin_once.get()?;
     #[cfg(feature = "diagnostics")]
-    if let Some(t) = &twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `twin_once` retains `t` until the title releases `this`.
+    Some(unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -485,13 +518,12 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let _ = ensure_twin(this)?;
+    let twin = resource(this).host.twin_once.get()?;
     let plane = twin.plane_or_make()?;
     #[cfg(feature = "diagnostics")]
     twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    // SAFETY: as in `twin_resource`. The OnceLock retains the same plane
-    // for the lifetime of the twin.
+    // SAFETY: `twin_once` and `plane` retain the resource for the lifetime of `this`.
     Some(unsafe { &*std::ptr::from_ref(&plane.texture) })
 }
 
@@ -1319,6 +1351,13 @@ struct Hosted {
     made: std::sync::OnceLock<Made>,
     /// Serializes one-time creation of `made` (never acquired on hot steady-state reads).
     make_lock: std::sync::Mutex<()>,
+    /// Lazily created colour twin for depth+UAV textures (only allocated on first UAV use
+    /// or `UNORDERED_ACCESS` barrier).
+    twin_once: std::sync::OnceLock<std::sync::Arc<Twin>>,
+    /// Serializes one-time lazy creation of `twin_once`.
+    twin_lock: std::sync::Mutex<()>,
+    /// Host refused to make a colour twin (or resource is ineligible): not retried.
+    twin_refused: std::sync::atomic::AtomicBool,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1760,16 +1799,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
         )
     });
-    let twin = twin_texture(&r.desc, &texture);
-    // One line per depth texture with unordered access: its address is
-    // the one target dumps and the captured frame's list of commands
-    // name.
+    // Lazy depth twins: defer colour twin allocation until first UAV view or
+    // `UNORDERED_ACCESS` barrier (`ensure_twin`), saving ~160 MB VRAM on depth+UAV
+    // textures that are only ever rasterized / sampled as depth.
+    let twin = None;
     if r.desc.flags & 6 == 6 {
         tracing::debug!(
             resource = ?this,
             desc = ?r.desc,
-            twin = twin.is_some(),
-            "depth textures: one with unordered access made"
+            "depth textures: one with unordered access made (twin deferred)"
         );
     }
     let mut host = HostTexture::new(texture, layout);
@@ -2136,9 +2174,9 @@ impl HostTexture {
                 *l = layout;
             }
         } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
                         layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
                     }
                 }
@@ -2338,11 +2376,12 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     if this.is_null() {
         return None;
     }
-    let made = hosted(this, true)?;
+    let (copy, _) = hosted(this, true)?;
     if made_for_views(this) {
         texture_at_cache::handed_off(this);
     }
-    Some(made)
+    let twin = resource(this).host.twin_once.get().cloned();
+    Some((copy, twin))
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve
@@ -2801,6 +2840,9 @@ fn new_resource(
         host: Hosted {
             made: std::sync::OnceLock::new(),
             make_lock: std::sync::Mutex::new(()),
+            twin_once: std::sync::OnceLock::new(),
+            twin_lock: std::sync::Mutex::new(()),
+            twin_refused: std::sync::atomic::AtomicBool::new(false),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3113,11 +3155,13 @@ fn new_address_resource(address: u64, desc: ResourceDesc, layout: u32, clear: *c
 /// ([`HostTexture::rest`]): the title's barriers of the object are not
 /// passed to it, and it is in its resting state when any list that names
 /// it runs (its upload's drain goes ahead of every list of the submission
-/// that first could; `crate::mips` counts a layout that writes).
+/// that first could; `crate::mips` counts a layout that writes). Where the
+/// handle has no texture to show, the object has no host copy and never
+/// gets one.
 fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
+    let hosted = match crate::mips::object_asked(handle, &words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -3125,8 +3169,10 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
             }
             return S_OK;
         }
-        crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
-        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        // The title is not told of a texture the host refuses, here as anywhere else:
+        // a console never answers this call with no memory. Its views show nothing.
+        crate::mips::AtHandle::Bare => None,
+        crate::mips::AtHandle::Loaded(texture, rest) => Some(std::sync::Arc::new(HostTexture::at_handle(texture, rest))),
     };
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -3137,10 +3183,15 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         visible_nodes: 1,
     };
     let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    let _ = resource.host.made.set((host, None));
+    match hosted {
+        Some(host) => {
+            let _ = resource.host.made.set((host, None));
+        }
+        // For good: a later use must not make a texture of its own, with nothing to fill it from.
+        None => resource.host.refused.store(true, std::sync::atomic::Ordering::Relaxed),
+    }
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
-    // (Refused, the object is dropped here, and names the handle no more.)
+    // (If handing out fails, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
@@ -4234,5 +4285,63 @@ mod placed_mip_tests {
                 (8, (height >> 3).max(1), 4)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bare_handle_tests {
+    use super::*;
+
+    fn bare_handle() -> (u64, ResourceDesc) {
+        let words = [0u32; 14];
+        let desc = ResourceDesc {
+            dimension: 0,
+            alignment: 0,
+            width: 0,
+            height: 0,
+            depth_or_array_size: 0,
+            mip_levels: 0,
+            format: 0,
+            sample_count: 0,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let handle = crate::mips::hand_out_loaded(&crate::mips::Loaded {
+            texture: 0,
+            desc: words,
+            memory: 0,
+            size: 0,
+            row_prefix_len: 0,
+        });
+        (handle, desc)
+    }
+
+    #[test]
+    fn a_call_that_hands_out_no_object_leaves_the_handle_as_it_was() {
+        let (handle, desc) = bare_handle();
+        crate::mips::field_names(handle, true);
+        let mut out: This = std::ptr::null();
+        let refused = at_handle(handle, desc, 0, std::ptr::null(), &[0xA5; 16], &mut out);
+        assert!(refused < 0 && out.is_null(), "{refused:#x}");
+        let asked = at_handle(handle, desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], std::ptr::null_mut());
+        assert_eq!(asked, crate::object::S_FALSE);
+        assert!(crate::mips::is_loaded(handle), "the title's field names it");
+        crate::mips::field_names(handle, false);
+        assert!(!crate::mips::is_loaded(handle), "no object was left behind to name it");
+    }
+
+    #[test]
+    fn a_loaded_handle_without_a_texture_still_gets_its_object() {
+        let (handle, desc) = bare_handle();
+        crate::mips::field_names(handle, true);
+        let mut out: This = std::ptr::null();
+        assert_eq!(at_handle(handle, desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        assert!(!out.is_null());
+        assert!(host_copy(out).is_none() && !host_waits(out), "refused for good: no use tries to make it again");
+        crate::mips::field_names(handle, false);
+        assert!(crate::mips::is_loaded(handle), "the object names it");
+        assert_eq!(resource_release(out), 0);
+        assert!(!crate::mips::is_loaded(handle), "its last Release lets the handle go");
     }
 }

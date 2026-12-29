@@ -91,10 +91,13 @@ pub struct LaunchOptions {
     pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
+    pub mip_bias_auto: bool,
     /// Zero lets the runtime choose based on the available CPU threads.
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    pub nv_pso_lean: bool,
     pub nv_exact_quads: bool,
+    pub colour_filter: bool,
     pub stable_textures: bool,
     pub adaptive_vram: bool,
     pub driver_cache_pressure: bool,
@@ -188,9 +191,12 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
+            mip_bias_auto: true,
             subrender_workers: 0,
             lazy_pipelines: false,
+            nv_pso_lean: true,
             nv_exact_quads: false,
+            colour_filter: true,
             stable_textures: false,
             adaptive_vram: false,
             driver_cache_pressure: false,
@@ -234,7 +240,7 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            preset: "ember".into(),
+            preset: "carbon".into(),
             colors: Default::default(),
         }
     }
@@ -314,6 +320,9 @@ pub struct Config {
     // Missing on disk means a pre-0.9.0 save, even though new configs start migrated.
     #[serde(default, rename = "rainFixDefaultV090")]
     pub rain_fix_default_v090: bool,
+    // One-time switch from legacy VODKA ember default to Buri Stealth Carbon.
+    #[serde(default, rename = "carbonThemeV030")]
+    pub carbon_theme_v030: bool,
     // The active profile lives in launch + settings.ini. Only inactive copies go in profiles.
     #[serde(rename = "activeProfile", alias = "active_profile")]
     pub active_profile: String,
@@ -333,6 +342,7 @@ impl Default for Config {
             paths: Paths::default(),
             launch: LaunchOptions::default(),
             rain_fix_default_v090: true,
+            carbon_theme_v030: true,
             active_profile: "Default".into(),
             profiles: BTreeMap::new(),
             theme: Theme::default(),
@@ -373,6 +383,18 @@ impl Config {
         // Older launchers serialized false even when the user never touched Rain Fix.
         self.launch.rain_fix = true;
         self.rain_fix_default_v090 = true;
+        true
+    }
+
+    pub(crate) fn migrate_carbon_theme(&mut self) -> bool {
+        if self.carbon_theme_v030 {
+            return false;
+        }
+        // Only migrate untouched legacy VODKA default (ember with no custom overrides).
+        if self.theme.preset == "ember" && self.theme.colors.is_empty() {
+            self.theme.preset = "carbon".into();
+        }
+        self.carbon_theme_v030 = true;
         true
     }
 
@@ -581,6 +603,7 @@ impl Config {
                 }
                 dirty |= config.normalize_memory_budgets();
                 dirty |= config.migrate_rain_fix();
+                dirty |= config.migrate_carbon_theme();
                 dirty |= config.migrate_overlay();
                 dirty |= Self::repair_launch_options(&mut config.launch, "active");
                 for (name, profile) in &mut config.profiles {
@@ -707,7 +730,7 @@ fn resolution_supported(value: &str) -> bool {
 fn theme_preset_supported(value: &str) -> bool {
     matches!(
         value,
-        "ember" | "obsidian" | "paper" | "vice" | "ocean" | "leonida" | "zinc" | "chalk"
+        "carbon" | "ember" | "obsidian" | "paper" | "vice" | "ocean" | "leonida" | "zinc" | "chalk"
     )
 }
 
@@ -1271,7 +1294,7 @@ mod tests {
         assert_eq!(loaded.launch.mip_bias, None);
         assert_eq!(loaded.launch.card_budget, None);
         assert_eq!(loaded.launch.dstorage_cache_gb, None);
-        assert_eq!(loaded.theme.preset, "ember");
+        assert_eq!(loaded.theme.preset, "carbon");
         assert_eq!(loaded.theme.colors.len(), 1);
         assert_eq!(loaded.theme.colors["bg"], "#123abc");
         assert!(loaded.launch.rain_fix);

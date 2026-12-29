@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
+#[cfg(test)]
+use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
@@ -119,7 +120,8 @@ pub fn reserve_low4g_cushion() {
     if held.is_some() {
         return;
     }
-    for mb in [512, 384, 256] {
+    // 192: the least that still holds the title's 185 MiB in one piece.
+    for mb in [512, 384, 256, 192] {
         if let Ok(at) = host_alloc(
             std::ptr::null_mut(),
             mb * MIB,
@@ -195,7 +197,9 @@ fn allocate_with_cushion(
     // allocation cannot take the freed span before this request uses it.
     let mut held = cushion.lock().unwrap_or_else(|e| e.into_inner());
     let first = allocate();
-    let (Err(ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY), Some(at)) = (first, *held) else {
+    // Whatever the error: which one a system gives for no room below 4 GiB
+    // differs, and a request that fails here for good ends the title.
+    let (Err(first_error), Some(at)) = (first, *held) else {
         return first;
     };
     // SAFETY: only the base of our own private reservation is stored here.
@@ -209,6 +213,7 @@ fn allocate_with_cushion(
     let result = allocate();
     drop(held);
     tracing::info!(
+        first_error,
         recovered = result.is_ok(),
         "xmem: released low address space and retried 32-bit allocation"
     );
@@ -1807,13 +1812,12 @@ mod low4g_tests {
     }
 
     #[test]
-    fn fixed_high_successful_and_unrelated_failures_keep_the_reservation() {
+    fn fixed_high_and_successful_requests_keep_the_reservation() {
         let at = reserve();
         let held = Mutex::new(Some(at as usize));
         for (base, flags, answer) in [
             (at, LOW, Err(ERROR_NOT_ENOUGH_MEMORY)),
             (null_mut(), GRAPHICS, Err(ERROR_NOT_ENOUGH_MEMORY)),
-            (null_mut(), LOW, Err(ERROR_COMMITMENT_LIMIT)),
             (null_mut(), LOW, Ok(at)),
         ] {
             let mut calls = 0;
@@ -1825,8 +1829,25 @@ mod low4g_tests {
             assert_eq!(result, answer);
             assert_eq!(*held.lock().unwrap(), Some(at as usize));
         }
-        // SAFETY: all four cases left our reservation intact.
+        // SAFETY: all three cases left our reservation intact.
         assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn any_low_error_releases_the_cushion_and_retries_once() {
+        let held = Mutex::new(Some(reserve() as usize));
+        let mut calls = 0;
+        let result = allocate_with_cushion(&held, null_mut(), LOW, || {
+            calls += 1;
+            if calls == 1 {
+                Err(ERROR_COMMITMENT_LIMIT)
+            } else {
+                Ok(0x4000 as *mut c_void)
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(result, Ok(0x4000 as *mut c_void));
+        assert!(held.lock().unwrap().is_none());
     }
 
     #[test]

@@ -24,8 +24,12 @@
 pub mod callhook;
 mod console_insn;
 mod crash;
+mod crash_exit;
 mod frame_batch_take;
+mod kind_lookup;
 mod parachute_guard;
+mod pool_wait;
+mod script_null;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
@@ -47,10 +51,17 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     report_unhandled_crashes,
 };
+pub use crash_exit::{TitleFilter, end_unhandled};
 pub use frame_batch_take::enable_frame_batch_take;
+pub use kind_lookup::kind_lookup_guard_unless_off;
 pub use parachute_guard::enable_parachute_guard;
+pub use pool_wait::pool_wait_unless_off;
+pub use script_null::script_null_unless_off;
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{
+    DetourError, absolute_jump, call_site, call_stub, detour, jump_stub, near_data, patch,
+    replace, restore_bytes,
+};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
@@ -59,7 +70,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::title_tls_index;
+pub use tls::{title_tls_block, title_tls_index};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{

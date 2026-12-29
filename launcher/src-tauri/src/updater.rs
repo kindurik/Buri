@@ -643,7 +643,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     match (first, second) {
         (
             "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
+            | "CHANGELOG.md" | "Play-Buri.bat" | "Setup-Runtimes-Buri.bat" | "shader-profiles.txt",
             None,
         ) => Some(clean),
         ("linux", Some(file))
@@ -663,6 +663,11 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             if name == "nvidia-od" {
                 let nested = iter.next()?.as_os_str().to_str()?;
                 if Path::new(crate::pcsetup::SHADOW_OD).file_name()? != nested {
+                    return None;
+                }
+            } else if name == "no-rt" {
+                let nested = iter.next()?.as_os_str().to_str()?;
+                if !nested.ends_with(".dxil") || !update_shader_name(nested) {
                     return None;
                 }
             } else if !update_shader_name(name) {
@@ -925,20 +930,10 @@ fn download_with_resolver<T>(
             }
             bail!("Could not download {tag}. {}", failures.join(". "))
         }
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
+        // Buri releases live only on GitHub (kindurik/Buri); never fall back to
+        // upstream VODKA's mirror when a GitHub download fails.
         Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = resolve(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            let package = download(&mirror)
-                .with_context(|| format!("GitHub download failed ({github:#}), then mirror download failed"))?;
-            Ok((mirror, package))
+            Err(github).context("Download from GitHub failed")
         }
         // A rate-limited GitHub API can still leave release downloads
         // available. Use GitHub's checksums and discard the mirror's size.
@@ -1017,15 +1012,22 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
 #[cfg(test)]
 mod tests {
     #[test]
-    fn private_primary_and_missing_github_fall_back_to_gtahub() {
+    fn first_available_uses_github_only_for_buri() {
         let mut attempts = Vec::new();
         let result = first_available(|source| {
             attempts.push(source);
-            ensure!(source == Source::Mirror, "HTTP 404");
             Ok(source)
         }).unwrap();
-        assert_eq!(result, Source::Mirror);
-        assert_eq!(attempts, [Source::Vodka, Source::GitHub, Source::Mirror]);
+        assert_eq!(result, Source::GitHub);
+        assert_eq!(attempts, [Source::GitHub]);
+
+        let mut fail_attempts = Vec::new();
+        let err = first_available::<Source>(|source| {
+            fail_attempts.push(source);
+            bail!("HTTP 404")
+        }).unwrap_err();
+        assert_eq!(fail_attempts, [Source::GitHub]);
+        assert!(format!("{err:#}").contains("GitHub: HTTP 404"));
     }
 
     #[test]
@@ -1141,7 +1143,7 @@ mod tests {
             if attempts.len() == 1 {
                 return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
             }
-            let base = "https://github.com/skuza-oss/vodka/releases/download/v0.7.7";
+            let base = "https://github.com/kindurik/Buri/releases/download/v0.7.7";
             assert_eq!(info.asset_url, Some(format!("{base}/{ASSET_NAME}")));
             assert_eq!(info.checksums_url, Some(format!("{base}/{CHECKSUMS_NAME}")));
             assert!(allowed_update_url(info.asset_url.as_deref().unwrap()));
@@ -1152,7 +1154,7 @@ mod tests {
         .unwrap();
         assert_eq!(attempts, ["git.gtahub.st", "GitHub"]);
         assert_eq!(info.source, "GitHub");
-        assert_eq!(info.release_url, "https://github.com/skuza-oss/vodka/releases/tag/v0.7.7");
+        assert_eq!(info.release_url, "https://github.com/kindurik/Buri/releases/tag/v0.7.7");
         assert_eq!(info.latest_version, "0.7.7");
         assert_eq!(info.notes, "notes");
     }
@@ -1345,6 +1347,27 @@ mod tests {
             assert!(allowed_release_entry(path).is_none(), "{path:?}");
         }
         assert!(allowed_release_entry(r".\scripts\get-runtimes.ps1").is_some());
+    }
+
+    #[test]
+    fn release_allowlist_accepts_buri_helpers_and_no_rt_shaders() {
+        for path in [
+            "Play-Buri.bat",
+            "Setup-Runtimes-Buri.bat",
+            "shader-profiles.txt",
+            "shader-replace/no-rt/191ecaed66eea3b1.compute.dxil",
+            "shader-replace/no-rt/34fb51b8a0312e82.compute.dxil",
+        ] {
+            assert!(allowed_release_entry(path).is_some(), "{path}");
+        }
+        for path in [
+            "shader-replace/no-rt/191ecaed66eea3b1.compute.hlsl",
+            "shader-replace/no-rt/extra/191ecaed66eea3b1.compute.dxil",
+            "shader-replace/no-rt/../vodka.exe",
+            "other.bat",
+        ] {
+            assert!(allowed_release_entry(path).is_none(), "{path}");
+        }
     }
 
     use super::*;

@@ -4,26 +4,56 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod audio_cmd_ring;
 mod batch_contexts;
+mod ccd_pair_lookup;
 mod census;
 mod copyback;
 mod cull_area;
+mod entity_components;
+mod entity_lookup;
+mod event_pool;
+mod fast_turn;
+mod fence_polls;
 mod first_person_fov;
+mod glass_scene;
 mod heap_events;
 mod hooks;
+mod imposters;
 mod inspect;
+mod interior_bounds;
+mod job_workers;
+mod leg_ik_bound;
 mod mips;
+mod model_check;
 mod mods;
+mod page_transitions;
+mod phone_exposure;
+mod photo_flash;
 mod pieces;
 mod tupdate;
 mod photos;
+mod poolend;
 mod poolfix;
 mod poolfull;
+mod queue_turn;
 mod rain;
+mod ray_scene;
+mod ring_wait;
 mod run;
+mod scene_pool;
+mod script_rate;
+mod secmo_colliders;
 mod shader;
+mod skeleton_bone_lookup;
+mod spin_fixes;
 mod subrender;
+mod sun_shadows;
+mod title_code;
+mod title_opt;
 mod translate;
+mod vehicle_lod_distances;
+mod water_order;
 mod weather;
 
 use std::path::PathBuf;
@@ -360,8 +390,10 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
+            // Reserve a contiguous virtual cushion below 4 GiB BEFORE mods,
+            // OptiScaler, or the title image can fragment low address space.
             if execute {
+                larp_hle::modules::xmem::reserve_low4g_cushion();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

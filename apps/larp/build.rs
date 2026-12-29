@@ -108,6 +108,7 @@ fn dxc() -> PathBuf {
 }
 
 const PLAIN: &[&str] = &[];
+const STRICT_IEEE: &[&str] = &["-Gis"];
 const NO_INLINE_RT: &[&str] = &["-DLARP_NO_INLINE_RT=1", "-DRaytracingAccelerationStructure=ByteAddressBuffer"];
 const NO_RT_LIGHTING: &[&str] = &["-DNO_RT_LIGHTING=1", "-DNO_TILE_MASK=1"];
 
@@ -282,9 +283,15 @@ fn replacements() {
             }
             continue;
         }
+        let source = std::fs::read_to_string(path).unwrap_or_default();
+        let base_defines = if source.lines().take(8).any(|line| line.trim() == "// larp-dxc: -Gis") {
+            STRICT_IEEE
+        } else {
+            PLAIN
+        };
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.to_path_buf(), to, profile, "-O3", PLAIN, None));
+            jobs.push((path.to_path_buf(), to, profile, "-O3", base_defines, None));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -295,7 +302,6 @@ fn replacements() {
                 jobs.push((path.to_path_buf(), od, profile, "-Od", PLAIN, None));
             }
         }
-        let source = std::fs::read_to_string(path).unwrap_or_default();
         let has_trace_shadow = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
         let has_views = sources.join(format!("{name}.views")).is_file();
         let no_rt_dir = out.join("no-rt");

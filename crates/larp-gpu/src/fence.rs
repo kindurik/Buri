@@ -242,6 +242,26 @@ pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usi
     }
 }
 
+/// Blocks briefly via `WaitOnAddress` while the title's fence value at `addr`
+/// has not yet reached `want` (signed 55-bit wrap distance matching retail's
+/// comparator at `+0x10a330`). Woken immediately by [`set`]'s `wake_address`
+/// call, with a 2 ms safety timeout so non-fence addresses never deadlock.
+pub extern "win64" fn title_fence_polled(addr: u64, want: u64) -> bool {
+    const TITLE_COMPARES_BELOW: u64 = 1 << 55;
+    if addr == 0 || (addr & 7) != 0 {
+        return false;
+    }
+    // SAFETY: called from the title's own fence poll loop (`+0x4fb0ad0`) right
+    // after the title itself dereferenced `*(addr as *const u64)`.
+    let cur = unsafe { (&*(addr as *const AtomicU64)).load(Ordering::Acquire) };
+    if cur.wrapping_sub(want) < TITLE_COMPARES_BELOW {
+        return true;
+    }
+    // SAFETY: `addr` and `&cur` are valid 8-byte aligned pointers for the call.
+    unsafe { wait_on_address(addr as *const c_void, (&raw const cur).cast(), 8, 2) };
+    true
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,

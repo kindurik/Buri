@@ -1,6 +1,5 @@
 import { prepareRow, rowShortcut, showRow, syncPicker } from './settings/selector'
 import { parents, settingsSections } from './settings/sections'
-import { profileLabel, renderProfileControls } from '../profiles'
 import { settingCopy } from './settings/copy'
 import { pinKeys } from '../runner-settings'
 import { int8Advice, presetAdvice, suggestInt8 } from '../budget'
@@ -132,10 +131,6 @@ function renderSettings(): string {
           aria-label="${tx('Search settings')}" aria-keyshortcuts="/ Control+k Control+f">
         <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="${tx('Clear search')}">${icons.close}</button>
       </div>
-      <button class="pf" popovertarget="settings-profile-bar" aria-label="${tx('Manage profiles')}" title="${tx('Settings profile')}">
-        <bdi id="profile-caption">${esc(profileLabel(state.config.activeProfile))}</bdi>${icons.chevron}
-      </button>
-      <div popover id="settings-profile-bar">${renderProfileControls()}</div>
     </div>
     <div class="settings-scroll" id="settings-scroll">
     <div id="breadcrumb"></div>

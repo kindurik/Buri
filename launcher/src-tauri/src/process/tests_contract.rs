@@ -62,10 +62,13 @@ fn shared() -> Env {
 fn play() -> Env {
     let mut env = shared();
     env.extend([
+        ("LARP_COLOUR_FILTER", "1"),
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
         ("LARP_LAZY_PIPELINES", "0"),
+        ("LARP_MIP_BIAS", "auto-soft"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
-        ("LARP_OVERLAY_THEME", "ember"),
+        ("LARP_NV_PSO_LEAN", "1"),
+        ("LARP_OVERLAY_THEME", "carbon"),
         ("LARP_RAIN_FIX", "1"),
     ]);
     env
@@ -182,9 +185,12 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         dlss_preset: "K".into(),
         dlss_int8: "m-int8".into(),
         mip_bias: Some(-0.5),
+        mip_bias_auto: true,
         subrender_workers: 5,
         lazy_pipelines: true,
+        nv_pso_lean: true,
         nv_exact_quads: true,
+        colour_filter: true,
         stable_textures: true,
         adaptive_vram: true,
         driver_cache_pressure: true,
@@ -280,7 +286,9 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_HIDE_PIPELINE_BANNER", "1"),
         ("LARP_KEPT_MIPS_MB", "512"),
         ("LARP_LAZY_PIPELINES", "1"),
+        ("LARP_NV_PSO_LEAN", "1"),
         ("LARP_NV_EXACT_QUADS", "1"),
+        ("LARP_COLOUR_FILTER", "1"),
         ("LARP_STABLE_TEXTURES", "1"),
         ("LARP_ADAPTIVE_VRAM", "1"),
         ("LARP_DRIVER_CACHE_TRIM", "pressure"),
@@ -542,10 +550,10 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
-    DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES NV_EXACT_QUADS PERF_OVERLAY
+    DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES NV_PSO_LEAN NV_EXACT_QUADS COLOUR_FILTER PERF_OVERLAY
     STABLE_TEXTURES ADAPTIVE_VRAM FSR_PRECISE_PACING
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_LETTERBOX NO_TEARING VSYNC ASYNC_COMPUTE
-    WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR
+    WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     SECONDARY_MIP_BIAS ANISO_16 FULL_REFLECTIONS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR RR_RAW FRAME_GENERATION FRAME_GENERATOR REFLEX
@@ -571,7 +579,6 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 "NO_MODS",
                 "WARP",
                 "D3D12_DRED",
-                "MIP_BIAS",
                 "DUALSENSE",
                 "DS_SDL",
                 "MOUSE_RAW_THREAD",

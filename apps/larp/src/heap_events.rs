@@ -200,7 +200,10 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    // Skip the title's redundant `clwb` cache-line writeback loop (~17 MiB/frame) once
+    // `heapfeed` has recorded the range — PCs are cache-coherent and `heapfeed` handles copies.
+    // Retail `xmem_cache_writeback_range` returns `lea rax, [rdx + rcx - 1]` (last byte address).
+    address.wrapping_add(len).wrapping_sub(1) as u64
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up

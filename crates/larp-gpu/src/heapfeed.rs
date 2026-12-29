@@ -494,11 +494,27 @@ fn coalesce_spans_into<W: SmallEntry>(
     max_total_gap: u64,
     out: &mut Vec<CoalescedBlock>,
 ) {
+    coalesce_spans_into_opt(writes, false, heap_start, cards_own, max_gap, max_span, max_total_gap, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coalesce_spans_into_opt<W: SmallEntry>(
+    writes: &mut [W],
+    already_sorted: bool,
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
+    max_gap: u64,
+    max_span: u64,
+    max_total_gap: u64,
+    out: &mut Vec<CoalescedBlock>,
+) {
     out.clear();
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    if !already_sorted {
+        writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    }
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -1426,12 +1442,12 @@ fn partition_overlapping_small_writes(
     overlap_out: &mut Vec<ShardedSmallWrite>,
     conflict_seqs: &mut Vec<u64>,
     spans: &mut Vec<(u64, u64, u64)>,
-) {
+) -> bool {
     overlap_out.clear();
     conflict_seqs.clear();
     spans.clear();
     if writes.is_empty() {
-        return;
+        return false;
     }
     for (lo, hi, seq) in queued {
         if lo < small_max && hi > small_min {
@@ -1439,13 +1455,13 @@ fn partition_overlapping_small_writes(
         }
     }
     if spans.is_empty() {
-        return;
+        return false;
     }
     // A lone queued copy in a hole is cheaper to reject with one scan.
     if let &[(lo, hi, _)] = spans.as_slice()
         && !writes.iter().any(|w| w.at + u64::from(w.len) > lo && w.at < hi)
     {
-        return;
+        return false;
     }
     // All copies cover the whole batch: no address sorting or copying needed.
     if spans.iter().all(|&(lo, hi, _)| lo <= small_min && hi >= small_max) {
@@ -1453,7 +1469,7 @@ fn partition_overlapping_small_writes(
         conflict_seqs.sort_unstable();
         conflict_seqs.dedup();
         std::mem::swap(writes, overlap_out);
-        return;
+        return false;
     }
     writes.sort_unstable_by_key(|w| (w.at, w.seq));
     spans.sort_unstable_by_key(|s| s.0);
@@ -1499,6 +1515,7 @@ fn partition_overlapping_small_writes(
     writes.truncate(clean);
     conflict_seqs.sort_unstable();
     conflict_seqs.dedup();
+    true
 }
 
 /// Split windows are consecutive and share a complete group. Cache the
@@ -1609,6 +1626,7 @@ fn shard_bytes<'a>(scratches: &'a [Vec<u8>], w: &ShardedSmallWrite) -> &'a [u8] 
 
 /// Coalesces one conflict-free epoch. Only the final contiguous copy of a
 /// chunk touches write-combined memory. GPU copies exclude alignment padding.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn flush_sharded_batch(
     writes: &mut [ShardedSmallWrite],
@@ -1622,16 +1640,47 @@ fn flush_sharded_batch(
     block_buf: &mut Vec<u8>,
     queued: &mut Vec<Queued>,
 ) {
-    coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+    flush_sharded_batch_opt(writes, false, scratches, heap_start, cards_own, max_gap, number, staging, blocks, block_buf, queued);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_sharded_batch_opt(
+    writes: &mut [ShardedSmallWrite],
+    already_sorted: bool,
+    scratches: &[Vec<u8>],
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
+    max_gap: u64,
+    number: u64,
+    staging: &mut impl ChunkStaging,
+    blocks: &mut Vec<CoalescedBlock>,
+    block_buf: &mut Vec<u8>,
+    queued: &mut Vec<Queued>,
+) {
+    coalesce_spans_into_opt(
+        writes,
+        already_sorted,
+        heap_start,
+        cards_own,
+        max_gap,
+        MAX_SPAN_BYTES,
+        MAX_BRIDGED_GAP_BYTES,
+        blocks,
+    );
     let mut sequence = GroupSequence::default();
     let mut remaining = blocks.as_slice();
     while !remaining.is_empty() {
         let mut bytes = 0;
         let mut count = 0;
+        let mut max_overlap_len = 0usize;
         for block in remaining {
-            let padded = ((block.end - block.start) as usize).next_multiple_of(16);
+            let block_len = (block.end - block.start) as usize;
+            let padded = block_len.next_multiple_of(16);
             if bytes + padded > CHUNK_BUDGET {
                 break;
+            }
+            if block.has_overlap {
+                max_overlap_len = max_overlap_len.max(block_len);
             }
             bytes += padded;
             count += 1;
@@ -1644,50 +1693,58 @@ fn flush_sharded_batch(
             no_upload_memory();
             return;
         };
-        let direct = count == 1 && !chunk[0].has_overlap && chunk[0].count == 1;
-        if !direct && block_buf.len() < bytes {
-            // Retain the high-water length across epochs. Never zero padding
-            // again or grow geometrically beyond the submit retention cap.
+        if max_overlap_len > block_buf.len() {
+            // Retain the high-water length across epochs only for overlapping blocks.
             block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
-            block_buf.resize(bytes, 0);
+            block_buf.resize(max_overlap_len, 0);
         }
         let mut rel = 0;
-        let mut borrowed = None;
         for block in chunk {
             let len = (block.end - block.start) as usize;
             let group = &mut writes[block.first..block.first + block.count];
-            let seq = if direct {
-                borrowed = Some(shard_bytes(scratches, &group[0]));
-                group[0].seq
-            } else {
-                let dst = &mut block_buf[rel..rel + len];
+            let wc_dst = data[rel..rel + len].as_mut_ptr().cast::<u8>();
+            let seq = if block.has_overlap {
+                let scratch_dst = &mut block_buf[..len];
                 let read_gap = |at: u64, gap: &mut [u8]| {
                     take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
                 };
-                if block.has_overlap {
-                    let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, dst, read_gap);
-                    if let Some(snapshot) = snapshot {
-                        if count == 1 {
-                            borrowed = Some(snapshot);
-                        } else {
-                            dst.copy_from_slice(snapshot);
-                        }
-                    }
-                    seq
-                } else {
-                    let mut seq = 0;
-                    let mut cursor = 0;
-                    for w in group.iter() {
-                        seq = seq.max(w.seq);
-                        let at = (w.at - block.start) as usize;
-                        if at > cursor {
-                            read_gap(block.start + cursor as u64, &mut dst[cursor..at]);
-                        }
-                        cursor = at + usize::from(w.len);
-                        dst[at..cursor].copy_from_slice(shard_bytes(scratches, w));
-                    }
-                    seq
+                let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, scratch_dst, read_gap);
+                let src = snapshot.unwrap_or(&block_buf[..len]);
+                // SAFETY: `wc_dst` points to `len` valid writable bytes in `data[rel..rel + len]`.
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), wc_dst, len) };
+                seq
+            } else if group.len() == 1 {
+                // Single disjoint write: already one contiguous burst directly into WC
+                // upload memory without an extra cached-RAM bounce.
+                let w = &group[0];
+                let bytes_w = shard_bytes(scratches, w);
+                // SAFETY: `bytes_w.len() == len`; `wc_dst` has `len` writable bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes_w.as_ptr(), wc_dst, bytes_w.len()) };
+                w.seq
+            } else {
+                // Multi-write or small (< 4 KiB) disjoint block: assemble into cached
+                // `block_buf` first so Zen 3 issues a single contiguous burst into
+                // Write-Combined (`WC`) upload memory instead of partial WCB flushes.
+                if len > block_buf.len() {
+                    block_buf.resize(len, 0);
                 }
+                let scratch_dst = &mut block_buf[..len];
+                let mut seq = 0;
+                let mut cursor = 0;
+                for w in group.iter() {
+                    seq = seq.max(w.seq);
+                    let at = (w.at - block.start) as usize;
+                    if at > cursor {
+                        // SAFETY: `scratch_dst[cursor..at]` is valid cached RAM.
+                        take(heap_start + block.start as usize + cursor, unsafe { scratch_dst.as_mut_ptr().add(cursor) }, at - cursor);
+                    }
+                    let bytes_w = shard_bytes(scratches, w);
+                    scratch_dst[at..at + bytes_w.len()].copy_from_slice(bytes_w);
+                    cursor = at + bytes_w.len();
+                }
+                // SAFETY: `wc_dst` has `len` valid writable bytes in `data[rel..rel + len]`.
+                unsafe { std::ptr::copy_nonoverlapping(scratch_dst.as_ptr(), wc_dst, len) };
+                seq
             };
             let room = len.next_multiple_of(16);
             queued.push(Queued {
@@ -1702,11 +1759,6 @@ fn flush_sharded_batch(
             });
             rel += room;
         }
-        let src = borrowed.unwrap_or_else(|| &block_buf[..bytes]);
-        let dst = &mut data[..src.len()];
-        // SAFETY: src is either the one snapshot or the complete assembled
-        // chunk. The separate mapped cut has room for all padded blocks.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len()) };
         staging.taken(arena, number);
     }
     blocks.clear();
@@ -3707,7 +3759,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         let mut uploads = SubmitUploads { staging, made: &mut made, chunks: &mut chunks };
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
         let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
-        partition_overlapping_small_writes(
+        let already_sorted = partition_overlapping_small_writes(
             queued.iter().map(|q| (q.at, q.at.saturating_add(q.len), q.seq)),
             writes,
             small_min,
@@ -3728,8 +3780,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 build_skip_ranges(cards_own_slice, heap_start, &queued, overlap_writes, skip_ranges);
                 skip_ranges.as_slice()
             };
-            flush_sharded_batch(
+            flush_sharded_batch_opt(
                 writes,
+                already_sorted,
                 scratch_pool,
                 heap_start,
                 barriers,
@@ -3749,8 +3802,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             for &boundary in conflict_seqs.iter() {
                 let split = cursor + overlap_writes[cursor..].partition_point(|w| w.seq < boundary);
                 if split > cursor {
-                    flush_sharded_batch(
+                    flush_sharded_batch_opt(
                         &mut overlap_writes[cursor..split],
+                        false,
                         scratch_pool,
                         heap_start,
                         cards_own_slice,
@@ -3765,8 +3819,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 cursor = split;
             }
             if cursor < overlap_writes.len() {
-                flush_sharded_batch(
+                flush_sharded_batch_opt(
                     &mut overlap_writes[cursor..],
+                    false,
                     scratch_pool,
                     heap_start,
                     cards_own_slice,

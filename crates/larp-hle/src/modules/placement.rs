@@ -283,9 +283,49 @@ pub fn start() {
         larp_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
             larp_gpu::on_background_thread(bind_background_ecores);
+        } else {
+            larp_gpu::on_background_thread(throttle_background_priority);
         }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    } else if mode() != Mode::Free {
+        // Non-hybrid / uniform-core CPUs (e.g. 6C/12T Zen 3): no E-cores to pin
+        // onto, so lower background worker priority while in-world so DirectStorage
+        // and shader-compile threads never preempt active render/simulation threads.
+        larp_gpu::on_background_thread(throttle_background_priority);
+    }
+}
+
+/// On non-hybrid CPUs without dedicated E-cores, drops the calling background
+/// worker thread to `THREAD_PRIORITY_BELOW_NORMAL` (`-1`) while in-world and
+/// restores its prior priority during bulk loads (`in_world = false`).
+pub(crate) fn throttle_background_priority(in_world: bool) {
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+    thread_local! { static SAVED_PRIO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) }; }
+    let saved = SAVED_PRIO.get();
+    if in_world == saved.is_some() {
+        return;
+    }
+    let get = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let th = current_thread();
+    if in_world {
+        let prev = get(th);
+        if prev != THREAD_PRIORITY_ERROR_RETURN && prev > THREAD_PRIORITY_BELOW_NORMAL {
+            if set(th, THREAD_PRIORITY_BELOW_NORMAL) != 0 {
+                SAVED_PRIO.set(Some(prev));
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, Relaxed) {
+                    tracing::info!(
+                        "thread placement: non-hybrid CPU background workers throttled to BELOW_NORMAL in-world"
+                    );
+                }
+            }
+        }
+    } else if let Some(prev) = saved {
+        let _ = set(th, prev);
+        SAVED_PRIO.set(None);
     }
 }
 
@@ -353,12 +393,28 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 struct Placement {
     bound: Option<usize>,
     primary: Option<usize>,
+    primary_mask: u64,
     physical: usize,
 }
 
 fn placement() -> Placement {
     static CHOSEN: OnceLock<Placement> = OnceLock::new();
     *CHOSEN.get_or_init(chosen)
+}
+
+/// Ordered list of primary (first-SMT-sibling) logical processor indices for
+/// the selected fast/frame cores (e.g. `[0, 2, 4, 6, 8, 10]` on a 6C/12T Zen 3),
+/// used as soft `SetThreadIdealProcessor` hints to spread recording workers
+/// across distinct physical cores without hard affinity locks.
+pub fn primary_logical_processors() -> Vec<u32> {
+    let mut mask = placement().primary_mask;
+    let mut out = Vec::with_capacity(mask.count_ones() as usize);
+    while mask != 0 {
+        let bit = mask.trailing_zeros();
+        out.push(bit);
+        mask &= mask - 1;
+    }
+    out
 }
 
 fn bound_to() -> Option<usize> {
@@ -396,6 +452,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     Placement {
         bound,
         primary: restrict(primary),
+        primary_mask: primary,
         physical: primary.count_ones() as usize,
     }
 }

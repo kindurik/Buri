@@ -134,6 +134,14 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 pub(crate) const CHUNK: u64 = 4 << 20;
+/// Finer 1 MiB sparse chunk granularity on <= 6 GiB cards (16 x 64 KiB tiles,
+/// matching `rt::POOL_CHUNK`): cuts internal reserved-buffer fragmentation by 4x
+/// so a single surviving small geometry piece no longer pins 4 MiB of VRAM.
+pub(crate) const CHUNK_SIX_GIB: u64 = 1 << 20;
+
+fn chunk_size() -> u64 {
+    if crate::cardmem::six_gib_budget() { CHUNK_SIX_GIB } else { CHUNK }
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -416,7 +424,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk_size(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -817,7 +825,10 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    COPIES_QUEUED.store(true, std::sync::atomic::Ordering::Release);
 }
+
+static COPIES_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
@@ -845,13 +856,31 @@ fn release_room(len: u64) {
     }
 }
 
+/// Settles completed resting pieces from `host::sweep()` (1 Hz) so idle
+/// sparse spans start their unmap timer even when no new uploads are queued.
+pub(crate) fn settle_idle() {
+    if let Ok(mut g) = STATE.try_lock()
+        && let Some(s) = g.as_mut()
+        && !s.resting.is_empty()
+    {
+        s.settle();
+    }
+}
+
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+    if !COPIES_QUEUED.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
     let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
+    let Some(s) = g.as_mut() else {
+        COPIES_QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        return Vec::new();
+    };
     s.settle();
     let copies = std::mem::take(&mut s.copies);
+    COPIES_QUEUED.store(false, std::sync::atomic::Ordering::Release);
     let had = s.bytes;
     s.bytes = 0;
     drop(g);
@@ -1000,6 +1029,17 @@ mod tests {
         assert_eq!(s.resting.len(), 2048);
         assert!(s.take_for_release(0, 3 * REACH).is_empty());
     }
+}
+
+/// Like [`answer`], also returning the aligned `[slot_start, slot_end)` range
+/// covered by the same piece buffer slot so `draw::Memo` can cache consecutive
+/// draws at different offsets inside the same geometry/constant slot.
+#[track_caller]
+pub(crate) fn answer_with_span(address: u64) -> Option<(Arc<Shadow>, u64, u64)> {
+    let shadow = answer(address)?;
+    let slot = slot_of(address);
+    let from = slot_address(slot);
+    Some((shadow, from, from + LARGE))
 }
 
 /// The host copy object of the buffer that holds `address`, a piece's

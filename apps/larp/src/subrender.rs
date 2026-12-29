@@ -4077,12 +4077,45 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
     (light, p11)
 }
 
+/// Softly spreads each subrender worker across distinct primary physical cores
+/// via `SetThreadIdealProcessor` once per worker thread so SMT siblings do not
+/// contend on the same Zen 3 core during heavy recording waves.
+#[cfg(windows)]
+fn spread_subrender_worker_once() {
+    thread_local! {
+        static SPREAD_DONE: Cell<bool> = const { Cell::new(false) };
+    }
+    if SPREAD_DONE.with(Cell::get) {
+        return;
+    }
+    SPREAD_DONE.with(|c| c.set(true));
+    static CORES: OnceLock<Vec<u32>> = OnceLock::new();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let cores = CORES.get_or_init(larp_hle::modules::placement::primary_logical_processors);
+    if cores.len() < 2 {
+        return;
+    }
+    let idx = NEXT.fetch_add(1, Ordering::Relaxed);
+    let target = cores[idx % cores.len()];
+    unsafe extern "system" {
+        fn SetThreadIdealProcessor(thread: isize, ideal_processor: u32) -> u32;
+    }
+    // SAFETY: soft OS scheduler hint on the calling thread for a valid primary logical processor.
+    unsafe {
+        let _ = SetThreadIdealProcessor(GetCurrentThread(), target);
+    }
+}
+
+#[cfg(not(windows))]
+fn spread_subrender_worker_once() {}
+
 /// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop so the
 /// critical-path lighting phase (`Part A1/A2/B`) and RT BVH phase (`phase=78`)
 /// run at the boost priority (`THREAD_PRIORITY_ABOVE_NORMAL` by default), track
 /// split roles / profiling cleanly, release each split part's in-flight bit
 /// after its last signal, and feed the live dynamic EMA LPT table.
 extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    spread_subrender_worker_once();
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;

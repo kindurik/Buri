@@ -8,8 +8,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use larp_shader::emit::host::PipelineDesc;
@@ -930,8 +930,106 @@ impl BindTrace {
     }
 }
 
+/// Serializes the first `SetPipelineState` of a PSO (and on NVIDIA, of PSOs
+/// sharing a shader hash) so two recording threads never race inside the driver's
+/// first-bind initialization (#2624; adapted from Vodka Continued `06f72da4` + `1f1b23ae`,
+/// GPL-3.0-or-later). After the first bind returns, later binds skip the lock
+/// with a single acquire load.
+/// `LARP_PSO_FIRST_BIND_LOCK=0` disables, `pso` locks per PSO, `all` locks globally.
+#[derive(Default)]
+pub(crate) struct FirstBind(AtomicBool);
+
+const FIRST_BIND_STRIPES: usize = 256;
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstBindLock {
+    Off,
+    PerPso,
+    Shaders,
+    OneTurn,
+}
+
+impl FirstBindLock {
+    fn stripes(self, key: usize, shaders: &str) -> Vec<usize> {
+        match self {
+            Self::Off => Vec::new(),
+            Self::PerPso => vec![first_bind_stripe(key)],
+            Self::OneTurn => vec![0],
+            Self::Shaders => {
+                let mut stripes: Vec<usize> = shaders
+                    .split(|c: char| !c.is_ascii_hexdigit())
+                    .filter(|hash| hash.len() == 16)
+                    .filter_map(|hash| u64::from_str_radix(hash, 16).ok())
+                    .map(|hash| first_bind_stripe(hash as usize))
+                    .collect();
+                if stripes.is_empty() {
+                    stripes.push(first_bind_stripe(key));
+                }
+                stripes.sort_unstable();
+                stripes.dedup();
+                stripes
+            }
+        }
+    }
+}
+
+fn first_bind_lock() -> FirstBindLock {
+    static LOCK: OnceLock<FirstBindLock> = OnceLock::new();
+    *LOCK.get_or_init(|| {
+        parse_first_bind_lock(
+            std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref(),
+            larp_shader::emit::host_nvidia(),
+        )
+    })
+}
+
+fn parse_first_bind_lock(raw: Option<&str>, nvidia: bool) -> FirstBindLock {
+    let raw = raw.map_or("", str::trim);
+    if ["0", "off", "false", "no"].iter().any(|off| raw.eq_ignore_ascii_case(off)) {
+        FirstBindLock::Off
+    } else if raw.eq_ignore_ascii_case("all") {
+        FirstBindLock::OneTurn
+    } else if nvidia && !raw.eq_ignore_ascii_case("pso") {
+        FirstBindLock::Shaders
+    } else {
+        FirstBindLock::PerPso
+    }
+}
+
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 56) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    pub(crate) fn run<R>(&self, key: usize, shaders: &str, bind: impl FnOnce() -> R) -> R {
+        self.run_with(first_bind_lock, key, shaders, bind)
+    }
+
+    fn run_with<R>(&self, mode: impl FnOnce() -> FirstBindLock, key: usize, shaders: &str, bind: impl FnOnce() -> R) -> R {
+        if self.0.load(Acquire) {
+            return bind();
+        }
+        let stripes = mode().stripes(key, shaders);
+        if stripes.is_empty() {
+            self.0.store(true, Release);
+            return bind();
+        }
+        let _guards: Vec<_> = stripes
+            .into_iter()
+            .map(|i| FIRST_BIND_LOCKS[i].lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let out = bind();
+        self.0.store(true, Release);
+        out
+    }
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
+    pub(crate) first_bind: FirstBind,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -943,6 +1041,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Pre-computed per-pipeline & per-stage binding decisions (`vodka-continued` `212ca3c1`).
+    pub(crate) bindings: BindingPlan,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -972,8 +1072,12 @@ pub(crate) struct HostPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
     /// Brackets `CS_MaterialTilesInitial` with a global UAV barrier when inline RT is unavailable.
     pub(crate) no_rt_barrier: bool,
-    /// True for `CS_ResolveToGBufferTiled_0..7` hair resolve compute pipelines (#4932).
+    /// True for hair colour resolve / strand-width compute pipelines (#4932).
     pub(crate) hair_resolve: bool,
+    /// Descriptor `(table_index, byte_offset)` entries read by this hair compute pipeline.
+    pub(crate) hair_views: &'static [(usize, u64)],
+    /// True for `ptfx_CS_PreRenderViewportSprite` whose dispatches are always capped.
+    pub(crate) capped: bool,
 }
 
 /// Whether compute shader `hash` needs a global UAV barrier when inline RT is unavailable.
@@ -1044,6 +1148,62 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
     can_reduce && error.code() == windows::Win32::Foundation::E_INVALIDARG
+}
+
+/// Pre-computed per-pipeline and per-stage binding flags (`vodka-continued` `212ca3c1`).
+/// Only the shape of a bind is fixed here; heap availability, epochs and cache hits stay live.
+#[derive(Default)]
+pub(crate) struct BindingPlan {
+    pub(crate) view_heap: bool,
+    pub(crate) epochs: bool,
+    pub(crate) root_srvs: bool,
+    pub(crate) cbv_or_srv: bool,
+    stages: [StageBindings; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StageBindings {
+    pub(crate) views: bool,
+    pub(crate) read_only: bool,
+    pub(crate) fits_cache: bool,
+}
+
+impl StageBindings {
+    fn new(stage: &Stage) -> Self {
+        let read_only = stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none();
+        let views = !stage.promoted_table_srvs.is_empty() || stage.promoted_bundle.is_some() || !read_only;
+        let args = stage.promoted_srvs.len()
+            + stage.promoted_table_srvs.len()
+            + usize::from(stage.promoted_bundle.is_some())
+            + stage.promoted_cbvs.len();
+        Self {
+            views,
+            read_only,
+            fits_cache: (1..=crate::draw::PROMOTED_STAGE_MAX_ARGS).contains(&args),
+        }
+    }
+}
+
+impl BindingPlan {
+    fn new(stages: &[Stage]) -> Self {
+        let mut plan = Self::default();
+        for (i, stage) in stages.iter().enumerate() {
+            let binding = StageBindings::new(stage);
+            plan.view_heap |= stage.plan.lists || binding.views;
+            plan.root_srvs |= !stage.promoted_srvs.is_empty();
+            plan.cbv_or_srv |= !stage.promoted_cbvs.is_empty() || !stage.promoted_srvs.is_empty();
+            if let Some(slot) = plan.stages.get_mut(i) {
+                *slot = binding;
+            }
+        }
+        plan.epochs = plan.view_heap || plan.cbv_or_srv;
+        plan
+    }
+
+    #[inline]
+    pub(crate) fn stage(&self, index: usize, stage: &Stage) -> StageBindings {
+        self.stages.get(index).copied().unwrap_or_else(|| StageBindings::new(stage))
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1806,10 +1966,12 @@ impl HostPipeline {
                     "host pipeline: adding UAV barrier around CS_MaterialTilesInitial without inline ray queries"
                 );
             }
+            let bindings = BindingPlan::new(&bound);
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
+                first_bind: FirstBind::default(),
                 compute: true,
                 mesh: false,
                 pso,
@@ -1817,6 +1979,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                bindings,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1830,6 +1993,8 @@ impl HostPipeline {
                 group_base,
                 no_rt_barrier,
                 hair_resolve: crate::hairtables::resolves(&shaders[0].hash),
+                hair_views: crate::hairtables::views(&shaders[0].hash),
+                capped: crate::indirect::is_capped(&shaders[0].hash),
             });
         }
         let Some(g) = g else {
@@ -1875,10 +2040,12 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let bindings = BindingPlan::new(&bound);
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
+                first_bind: FirstBind::default(),
                 compute: false,
                 mesh: true,
                 pso,
@@ -1886,6 +2053,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                bindings,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1899,6 +2067,8 @@ impl HostPipeline {
                 group_base: None,
                 no_rt_barrier: false,
                 hair_resolve: false,
+                hair_views: &[],
+                capped: false,
             });
         }
 
@@ -2052,10 +2222,12 @@ impl HostPipeline {
             }
         }
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
+        let bindings = BindingPlan::new(&bound);
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
+            first_bind: FirstBind::default(),
             compute: false,
             mesh: false,
             pso,
@@ -2063,6 +2235,7 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             stages: bound,
+            bindings,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
@@ -2081,6 +2254,8 @@ impl HostPipeline {
             group_base: None,
             no_rt_barrier: false,
             hair_resolve: false,
+            hair_views: &[],
+            capped: false,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2587,7 +2762,9 @@ mod tests {
             material_masks: false,
             air_volume: false,
             alpha_volume: false,
+            vol_march: false,
             temporal_gi: false,
+            ambient: Default::default(),
             dof_noop_composite: false,
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
@@ -2721,6 +2898,22 @@ mod tests {
         assert_eq!(trace.measure(|| {}).0, "repeat");
         let recreated = BindTrace::with_threshold("same".into(), 1).unwrap();
         assert_eq!(recreated.measure(|| {}).0, "first");
+    }
+
+    #[test]
+    fn first_bind_lock_defaults_to_shared_shaders_on_nvidia_and_respects_overrides() {
+        assert_eq!(parse_first_bind_lock(None, true), FirstBindLock::Shaders);
+        assert_eq!(parse_first_bind_lock(None, false), FirstBindLock::PerPso);
+        assert_eq!(parse_first_bind_lock(Some("pso"), true), FirstBindLock::PerPso);
+        assert_eq!(parse_first_bind_lock(Some("all"), false), FirstBindLock::OneTurn);
+        assert_eq!(parse_first_bind_lock(Some("0"), true), FirstBindLock::Off);
+        assert_eq!(parse_first_bind_lock(Some("off"), true), FirstBindLock::Off);
+        let a = FirstBindLock::Shaders.stripes(0x100, "[vertex 0123456789abcdef, pixel fedcba9876543210]");
+        let b = FirstBindLock::Shaders.stripes(0x200, "[vertex 0123456789abcdef, pixel 1111111111111111]");
+        assert!(a.iter().any(|s| b.contains(s)), "shared shader must share a lock stripe");
+        let fb = FirstBind::default();
+        assert_eq!(fb.run_with(|| FirstBindLock::Shaders, 0x100, "[compute 0123456789abcdef]", || 7), 7);
+        assert_eq!(fb.run_with(|| FirstBindLock::Off, 0x100, "", || 9), 9);
     }
 
     #[test]

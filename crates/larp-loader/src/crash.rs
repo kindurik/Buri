@@ -28,7 +28,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
-const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+pub(crate) const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+pub(crate) const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
@@ -46,6 +47,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         }
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            larp_core::shortcuts::put_back_now();
             larp_core::logging::flush();
             append_to_log(&format!(
                 "larp: panic on thread {:?}: {info}\n{}",
@@ -71,6 +73,11 @@ fn open_crash_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         .create(true)
         .append(true)
         .open(path)
+}
+
+/// The crash log, open to append to; none before [`log_crashes_to`].
+pub(crate) fn crash_log() -> Option<std::fs::File> {
+    LOG.get().and_then(|file| open_crash_log(file).ok())
 }
 
 fn append_to_log(text: &str) {
@@ -150,10 +157,16 @@ pub fn report_unhandled_crashes() {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes the exception being dispatched.
+        unsafe { crate::crash_exit::end_unhandled(info, None) }
+    }
+    crate::crash_exit::start();
     // SAFETY: the handler stays valid for the process lifetime.
-    unsafe { AddVectoredExceptionHandler(0, Some(handler)) };
-    // The title later installs its own filter and calls report_unhandled first.
-    report_unhandled_crashes();
+    unsafe {
+        AddVectoredExceptionHandler(0, Some(handler));
+        SetUnhandledExceptionFilter(Some(filter));
+    }
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
 }
@@ -413,13 +426,25 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         // SAFETY: the faulting thread's context for this exception.
         && crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
     {
-        return -1; // EXCEPTION_CONTINUE_EXECUTION
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::script_null::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     if fault.ExceptionCode == EXCEPTION_BREAKPOINT
         // SAFETY: the faulting thread's context for this exception.
         && crate::frame_batch_take::recover(fault, unsafe { &mut *(*info).ContextRecord })
     {
-        return -1; // EXCEPTION_CONTINUE_EXECUTION
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if fault.ExceptionCode == EXCEPTION_BREAKPOINT
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::pool_wait::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     if fault.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION {
@@ -446,6 +471,7 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    larp_core::shortcuts::put_back_for_good();
     larp_core::logging::wait_drained_lockfree(150);
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };

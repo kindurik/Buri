@@ -2200,6 +2200,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[3],
         },
         record32_pool_index: 9,
+        record48_taken: Function {
+            rva: 0x4F3_FC06,
+            entry: &[0x89, 0x06, 0x48, 0x89, 0xF8],
+            rip_relative: &[],
+        },
+        record48_none: 0x6BA_7C30,
     }),
     pool_full: Some(PoolFull {
         take: Function {
@@ -2242,6 +2248,11 @@ pub struct RecordPools {
     pub gpupool_count_lookup: Function,
     /// Index of the 32-byte GPU record pool in `DAT_146500890[0..24]` (stride 32).
     pub record32_pool_index: u32,
+    /// In the 48-byte pool's allocator (`title+0x4F3FAD0`), behind its lock:
+    /// `mov [rsi], eax` and `mov rax, rdi`. With no record left, `rdi` is null.
+    pub record48_taken: Function,
+    /// Global holding the u32 index of the title's null 48-byte render record.
+    pub record48_none: usize,
 }
 
 /// A title pool whose take traps (`int3`) when its free list is empty or

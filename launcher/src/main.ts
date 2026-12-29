@@ -107,6 +107,7 @@ import './theme.css'
 import './style.css'
 import './shell.css'
 import './redesign.css'
+import './buri-overhaul.css'
 import './brand-dawn.css'
 import { showRow, stepRow } from './pages/settings/selector'
 

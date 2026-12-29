@@ -810,6 +810,22 @@ pub(crate) fn guarded(hash: &str) -> bool {
     GUARDED.binary_search(&hash).is_ok()
 }
 
+/// `ptfx_CS_PreRenderViewportSprite`: always capped (direct & indirect) to prevent
+/// runaway particle dispatches from triggering TDR during explosions
+/// (adapted from Vodka Continued `2ceec4ff`, GPL-3.0-or-later).
+const CAPPED: &str = "186de5778eb555c8";
+const MOST_GROUPS: u64 = 1 << 20;
+
+pub(crate) fn is_capped(hash: &str) -> bool {
+    hash == CAPPED
+}
+
+pub(crate) fn cap_direct(groups: [u32; 3]) -> [u32; 3] {
+    let groups = groups.map(|n| n.min(PART));
+    let all: u64 = groups.into_iter().map(u64::from).product();
+    if all > MOST_GROUPS { [0; 3] } else { groups }
+}
+
 /// Copy the active records into list-owned scratch space. Preserve the
 /// caller's count buffer and stride, and reuse the existing GPU budget.
 pub(crate) fn bound_guarded(
@@ -1092,6 +1108,21 @@ mod guarded_tests {
         // The guard matters only where `bounded` would run the record as made.
         for h in GUARDED {
             assert!(bounded(h).is_some(), "{h} is already executed in parts");
+        }
+    }
+
+    #[test]
+    fn a_direct_dispatch_is_capped_as_the_clamp_caps_a_record() {
+        assert!(is_capped(CAPPED));
+        assert!(!is_capped("0000000000000000"));
+        assert!(!guarded(CAPPED));
+        for kept in [[0; 3], [1; 3], [PART, 1, 1], [1024, 1024, 1], [0, PART, PART]] {
+            assert_eq!(cap_direct(kept), kept);
+        }
+        assert_eq!(cap_direct([PART + 1, 1, 1]), [PART, 1, 1]);
+        assert_eq!(cap_direct([u32::MAX, 0, 1]), [PART, 0, 1]);
+        for runaway in [[1024, 1024, 2], [1025, 1024, 1], [PART, 17, 1], [u32::MAX; 3]] {
+            assert_eq!(cap_direct(runaway), [0; 3], "{runaway:?}");
         }
     }
 }

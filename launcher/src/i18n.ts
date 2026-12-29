@@ -82,7 +82,29 @@ export function listSeparator(): string {
   return language === 'ar' ? '، ' : /^(zh|ja)/.test(language) ? '、' : ', '
 }
 
+/** This build is Buri; the shared catalogs and the core's messages still say VODKA. */
+/** Matches a brand word only as prose: never inside a path, a file name or an identifier. */
+function brandWord(word: string): RegExp {
+  return new RegExp(`(?<![\\\\/\\w.])${word}(?![\\\\/\\w]|\\.\\w)`, 'g')
+}
+const VODKA_WORD = brandWord('VODKA')
+const BURI_WORD = brandWord('Buri')
+
+export function brand(text: string): string {
+  return text.replace(VODKA_WORD, 'Buri')
+}
+
+/** Back to the catalog wording, so text already shown as Buri still matches the catalogs' keys. */
+export function unbrand(text: string): string {
+  return text.replace(BURI_WORD, 'VODKA')
+}
+
 export function t(source: string, ...args: (string | number)[]): string {
+  return brand(translate(source, ...args))
+}
+
+/** The catalog lookup before branding, for code that matches the original wording. */
+export function translate(source: string, ...args: (string | number)[]): string {
   const text = Object.hasOwn(messages, source) ? messages[source] : source
   if (!args.length) return text
   // Keep the two operands together in an RTL sentence. The inner isolates

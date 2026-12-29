@@ -89,6 +89,24 @@ impl Theme {
         }
     }
 
+    pub const CARBON: Self = Self {
+        bg: Rgb::hex(0x09090b),
+        panel: Rgb::hex(0x101012),
+        surface: Rgb::hex(0x18181b),
+        hover: Rgb::hex(0x232328),
+        line: Rgb::hex(0x242428),
+        line_strong: Rgb::hex(0x3a3a42),
+        fg: Rgb::hex(0xf4f4f5),
+        muted: Rgb::hex(0xa1a1aa),
+        subtle: Rgb::hex(0x71717a),
+        accent: Rgb::hex(0xf4f4f5),
+        on_accent: Rgb::hex(0x09090b),
+        ok: Rgb::hex(0xd4d4d8),
+        warn: Rgb::hex(0xe4e4e7),
+        on_warn: Rgb::hex(0x1a1200),
+        danger: Rgb::hex(0xfafafa),
+    };
+
     pub const EMBER: Self = Self {
         bg: Rgb::hex(0x0c0b0a),
         panel: Rgb::hex(0x141210),
@@ -261,6 +279,7 @@ impl Theme {
             let key = key.trim().to_ascii_lowercase();
             if key == "preset" {
                 theme = match value.to_ascii_lowercase().as_str() {
+                    "carbon" => Self::CARBON,
                     "ember" => Self::EMBER,
                     "obsidian" => Self::OBSIDIAN,
                     "paper" => Self::PAPER,
@@ -302,8 +321,8 @@ impl Theme {
 mod tests {
     use super::*;
 
-    const PRESETS: [&str; 9] = [
-        "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
+    const PRESETS: [&str; 10] = [
+        "carbon", "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
     ];
 
     #[test]

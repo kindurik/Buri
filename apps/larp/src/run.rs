@@ -245,6 +245,7 @@ pub fn run(
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
+            larp_core::shortcuts::put_back_for_good();
             larp_hle::modules::gameinput::shutdown();
         }
     }
@@ -254,13 +255,17 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
-    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
-        if larp_loader::enable_parachute_guard(&hash, image.base()) {
-            tracing::info!("parachute mission guard enabled");
-        } else {
-            tracing::warn!("parachute mission guard unavailable for this title image");
-        }
+    if larp_core::switch::off("LARP_PARACHUTE_GUARD") {
+        tracing::info!("parachute mission guard off (LARP_PARACHUTE_GUARD=0)");
+    } else if larp_loader::enable_parachute_guard(&hash, image.base()) {
+        tracing::info!("parachute mission guard on (LARP_PARACHUTE_GUARD=0 turns it off)");
+    } else {
+        tracing::warn!("parachute mission guard unavailable for this title image");
     }
+    larp_loader::script_null_unless_off(&hash, image.base());
+    larp_loader::pool_wait_unless_off(&hash, image.base());
+    // SAFETY: mapped idle title image for `hash`, before any title code runs.
+    unsafe { larp_loader::kind_lookup_guard_unless_off(&hash, image.base()) };
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
@@ -279,7 +284,9 @@ pub fn run(
     unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
     crate::hooks::capacities(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
+    crate::poolend::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
+    crate::model_check::install(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -313,6 +320,39 @@ pub fn run(
         let img_size = image.info().size_of_image as usize;
         crate::cull_area::install(&hash, image.base(), img_size);
         crate::tupdate::install(&hash, image.base(), img_size);
+        larp_hle::anim_prio::install(&hash, image.base(), img_size);
+        larp_hle::crashguard::install(&hash, image.base());
+        crate::ccd_pair_lookup::install(&hash, image.base(), img_size);
+        crate::skeleton_bone_lookup::install(&hash, image.base(), img_size);
+        crate::imposters::install(&hash, image.base(), img_size);
+        crate::sun_shadows::install(&hash, image.base(), img_size);
+        crate::glass_scene::install(&hash, image.base(), img_size);
+        crate::vehicle_lod_distances::install(&hash, image.base(), img_size);
+        crate::photo_flash::install(&hash, image.base(), img_size);
+        crate::phone_exposure::install(&hash, image.base(), img_size);
+        crate::water_order::install(&hash, image.base(), img_size);
+        // NOTE: `joinwake` verifies original `QUEUE_POP` bytes at `+0x4D9_DA60`,
+        // so it MUST install before `spin_fixes` patches `+0x4D9_DA60` in place.
+        larp_hle::joinwake::install(&hash, image.base(), img_size, None);
+        larp_hle::recguard::install(image.base(), img_size, larp_game::hooks::hooks(&hash).is_some());
+        crate::job_workers::install(&hash, image.base(), img_size);
+        crate::fast_turn::install(&hash, image.base(), img_size);
+        crate::fence_polls::install(&hash, image.base(), img_size);
+        crate::scene_pool::install(&hash, image.base(), img_size);
+        crate::spin_fixes::install(&hash, image.base(), img_size);
+        crate::queue_turn::install(&hash, image.base(), img_size);
+        crate::ring_wait::install(&hash, image.base(), img_size);
+        crate::ray_scene::install(&hash, image.base(), img_size);
+        crate::title_opt::install(&hash, image.base(), image.info());
+        crate::audio_cmd_ring::start(image.base());
+        crate::entity_lookup::install(&hash, image.base(), img_size);
+        crate::entity_components::install(&hash, image.base(), img_size);
+        crate::leg_ik_bound::install(&hash, image.base(), img_size);
+        crate::secmo_colliders::install(&hash, image.base(), img_size);
+        crate::event_pool::install(&hash, image.base());
+        crate::interior_bounds::install(&hash, image.base());
+        crate::page_transitions::install(&hash, image.base());
+        crate::script_rate::install(&hash, image.base());
     }
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());

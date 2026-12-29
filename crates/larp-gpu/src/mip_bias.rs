@@ -80,12 +80,30 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
+/// Optional callback notified whenever the active world mip bias changes.
+static ON_BIAS_CHANGE: OnceLock<fn(f32)> = OnceLock::new();
+
+/// Register a callback invoked whenever the upscaler render/display ratio updates.
+pub fn on_bias_change(cb: fn(f32)) {
+    let _ = ON_BIAS_CHANGE.set(cb);
+}
+
+/// Current active world mip bias (<= 0 when negative upscaling bias is active, else 0).
+pub fn current_world_bias() -> f32 {
+    offset(mode(), render_ratio())
+}
+
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
 /// and `auto-soft`. Pass `Some(render_width / display_width)` while an
 /// upscaler is active, or `None` when off.
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
-    RENDER_RATIO.store(bits, Relaxed);
+    let prev = RENDER_RATIO.swap(bits, Relaxed);
+    if prev != bits
+        && let Some(&cb) = ON_BIAS_CHANGE.get()
+    {
+        cb(current_world_bias());
+    }
 }
 
 // Tequila v0.6.0 stable sampler policy (GPL-3.0-or-later).

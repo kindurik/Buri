@@ -180,6 +180,74 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Builds an entry thunk that skips full register/XMM save + Rust FFI when
+/// `rcx == 0`, `(rcx & 7) != 0`, or `*(rcx + rcx_off) as u16 <= threshold`.
+///
+/// Caller guarantees `replaced` overwrites arithmetic EFLAGS before any read
+/// (e.g. a function prologue ending with `sub rsp, imm8`) and `replaced.len() + 14 <= 127`.
+fn guarded_entry_thunk(
+    before: usize,
+    replaced: &[u8],
+    resume: usize,
+    rcx_off: i8,
+    threshold: u16,
+) -> Vec<u8> {
+    let fast_len = replaced.len() + 14;
+    debug_assert!(fast_len <= i8::MAX as usize);
+    let mut c = Vec::with_capacity(18 + fast_len + 160);
+    c.extend([0x48, 0x85, 0xC9]); // test rcx, rcx
+    c.extend([0x74, 0x0D]); // jz .fast (+13)
+    c.extend([0xF6, 0xC1, 0x07]); // test cl, 7
+    c.extend([0x75, 0x08]); // jnz .fast (+8)
+    c.extend([0x66, 0x81, 0x79, rcx_off as u8]); // cmp word ptr [rcx + rcx_off], threshold
+    c.extend(threshold.to_le_bytes());
+    c.extend([0x77, fast_len as u8]); // ja .slow (+fast_len)
+    // .fast:
+    c.extend(replaced);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+    // .slow:
+    c.extend(before_thunk(before, replaced, resume));
+    c
+}
+
+/// Turns the function entry at `entry` into a jump to a guarded thunk that only
+/// invokes `before` when `rcx` is non-null, 8-byte aligned, and the `u16` at
+/// `[rcx + rcx_off]` is strictly greater than `threshold`.
+///
+/// # Safety
+/// Same as [`hook_entry`], plus `prologue` must overwrite arithmetic flags
+/// before any instruction reads them and `[rcx + rcx_off]` must be readable
+/// whenever `rcx` is non-null and 8-byte aligned.
+pub unsafe fn hook_entry_if_rcx_u16_gt(
+    entry: usize,
+    prologue: &[u8],
+    rcx_off: i8,
+    threshold: u16,
+    before: Before,
+) -> Result<()> {
+    if prologue.len() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+    }
+    if prologue.len() + 14 > i8::MAX as usize {
+        bail!("prologue of {} bytes is too long for guarded fast path", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let thunk = place(
+        entry,
+        &guarded_entry_thunk(before as usize, prologue, entry + prologue.len(), rcx_off, threshold),
+    )?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -213,4 +281,31 @@ pub fn after_stub(after: After) -> Result<usize> {
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_entry_thunk_encodes_exact_fast_and_slow_branches() {
+        let prologue = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
+        let resume = 0x1_44E4_E019usize;
+        let before = 0x0000_7FF6_1234_5678usize;
+        let thunk = guarded_entry_thunk(before, &prologue, resume, 0x26, 0xFED0);
+        // Header: 18 bytes before `.fast`
+        assert_eq!(&thunk[0..3], &[0x48, 0x85, 0xC9]); // test rcx, rcx
+        assert_eq!(&thunk[3..5], &[0x74, 0x0D]); // jz .fast (5 + 13 = 18)
+        assert_eq!(&thunk[5..8], &[0xF6, 0xC1, 0x07]); // test cl, 7
+        assert_eq!(&thunk[8..10], &[0x75, 0x08]); // jnz .fast (10 + 8 = 18)
+        assert_eq!(&thunk[10..16], &[0x66, 0x81, 0x79, 0x26, 0xD0, 0xFE]); // cmp word [rcx+0x26], 0xfed0
+        let fast_len = prologue.len() + 14;
+        assert_eq!(&thunk[16..18], &[0x77, fast_len as u8]); // ja .slow (18 + fast_len)
+        // `.fast` at 18: prologue + jmp [rip+0] + resume
+        assert_eq!(&thunk[18..18 + prologue.len()], &prologue);
+        assert_eq!(&thunk[18 + prologue.len()..18 + prologue.len() + 6], &[0xFF, 0x25, 0, 0, 0, 0]);
+        assert_eq!(&thunk[18 + prologue.len() + 6..18 + fast_len], &(resume as u64).to_le_bytes());
+        // `.slow` starts with pushfq (`0x9C`) from `before_thunk`
+        assert_eq!(thunk[18 + fast_len], 0x9C);
+    }
 }
